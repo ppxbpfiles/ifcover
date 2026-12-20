@@ -1,0 +1,7 @@
+build/
+dist/
+*.o
+*.tmp
+third_party/libjpeg-turbo/include/
+third_party/libjpeg-turbo/lib32/
+third_party/libjpeg-turbo/lib64/
