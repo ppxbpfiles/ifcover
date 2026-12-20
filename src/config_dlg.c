@@ -345,11 +345,12 @@ int WINAPI ifcover_configuration_dlg(HWND parent, int fnc)
     if (fnc == 0) {
         MessageBoxW(
             parent,
-            L"PDF, Archive & RAW Cover Plug-in (ifcover) v1.10\n\n"
+            L"PDF, Archive, RAW & Audio Cover Plug-in (ifcover) v1.20\n\n"
             L"\u5BFE\u5FDC\u5F62\u5F0F: PDF / EPUB / AZW3 / MOBI / AZW / PRC / FB2 /\n"
             L"DWG / DXF / DOCX / XLSX / PPTX / ODT / ODS / ODP /\n"
             L"ZIP / CBZ / RAR / CBR / 7Z / CB7 / CBT / TAR / LZH / LHA /\n"
-            L"RAW (DNG / CR2 / CR3 / NEF / ARW / ORF / RW2 / RAF / PEF \u7B49)\n\n"
+            L"RAW (DNG / CR2 / CR3 / NEF / ARW / ORF / RW2 / RAF / PEF \u7B49) /\n"
+            L"Audio (MP3 / FLAC / M4A / M4B / OGG / OPUS / WMA / WAV / AIFF)\n\n"
             L"This software is based in part on the work of the\n"
             L"Independent JPEG Group (libjpeg-turbo).",
             L"ifcover - About",

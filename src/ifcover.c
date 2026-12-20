@@ -9,26 +9,31 @@
 #include "fb2_handler.h"
 #include "cad_handler.h"
 #include "raw_handler.h"
+#include "audio_handler.h"
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 
 static const char *const g_plugin_info_a[] = {
     "00IN",
-    "PDF, Archive & RAW Cover Plug-in (ifcover) v1.10",
+    "PDF, Archive, RAW & Audio Cover Plug-in (ifcover) v1.20",
     "*.PDF;*.EPUB;*.AZW3;*.MOBI;*.AZW;*.PRC;*.FB2;*.DWG;*.DXF;*.DOCX;*.XLSX;*.PPTX;*.ODT;*.ODS;*.ODP;*.ZIP;*.CBZ;*.RAR;*.CBR;*.7Z;*.CB7;*.CBT;*.TAR;*.LZH;*.LHA",
     "PDF / Ebook / CAD / Office / Archive Cover",
     "*.DNG;*.CR2;*.CR3;*.CRW;*.NEF;*.NRW;*.ARW;*.SR2;*.SRF;*.ORF;*.RW2;*.RAF;*.PEF;*.RWL;*.SRW;*.X3F;*.MRW;*.MDC;*.DCR;*.K25;*.KDC;*.ERF;*.IIQ;*.3FR;*.FFF;*.MEF;*.MOS;*.RMF;*.STI;*.RAW",
-    "Camera RAW Preview"
+    "Camera RAW Preview",
+    "*.MP3;*.FLAC;*.M4A;*.M4B;*.OGG;*.OPUS;*.WMA;*.WAV;*.AIF;*.AIFF",
+    "Audio Cover Art"
 };
 
 static const wchar_t *const g_plugin_info_w[] = {
     L"00IN",
-    L"PDF, Archive & RAW Cover Plug-in (ifcover) v1.10",
+    L"PDF, Archive, RAW & Audio Cover Plug-in (ifcover) v1.20",
     L"*.PDF;*.EPUB;*.AZW3;*.MOBI;*.AZW;*.PRC;*.FB2;*.DWG;*.DXF;*.DOCX;*.XLSX;*.PPTX;*.ODT;*.ODS;*.ODP;*.ZIP;*.CBZ;*.RAR;*.CBR;*.7Z;*.CB7;*.CBT;*.TAR;*.LZH;*.LHA",
     L"PDF / Ebook / CAD / Office / Archive Cover",
     L"*.DNG;*.CR2;*.CR3;*.CRW;*.NEF;*.NRW;*.ARW;*.SR2;*.SRF;*.ORF;*.RW2;*.RAF;*.PEF;*.RWL;*.SRW;*.X3F;*.MRW;*.MDC;*.DCR;*.K25;*.KDC;*.ERF;*.IIQ;*.3FR;*.FFF;*.MEF;*.MOS;*.RMF;*.STI;*.RAW",
-    L"Camera RAW Preview"
+    L"Camera RAW Preview",
+    L"*.MP3;*.FLAC;*.M4A;*.M4B;*.OGG;*.OPUS;*.WMA;*.WAV;*.AIF;*.AIFF",
+    L"Audio Cover Art"
 };
 
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)
@@ -216,7 +221,8 @@ enum {
     INPUT_KIND_FB2     = 3,
     INPUT_KIND_DWG     = 4,
     INPUT_KIND_DXF     = 5,
-    INPUT_KIND_RAW     = 6
+    INPUT_KIND_RAW     = 6,
+    INPUT_KIND_AUDIO   = 7
 };
 
 static int detect_input_kind(const IfCoverInput *in, char *badge_label, size_t badge_cap)
@@ -267,6 +273,7 @@ static int detect_input_kind(const IfCoverInput *in, char *badge_label, size_t b
             else if (ifcover_is_fb2_magic(hdr, hdr_len)) lbl = "FB2";
             else if (ifcover_is_dwg_magic(hdr, hdr_len)) lbl = "DWG";
             else if (ifcover_is_dxf_magic(hdr, hdr_len)) lbl = "DXF";
+            else if (ifcover_is_audio_magic(hdr, hdr_len, 0)) lbl = "AUDIO";
             else if (ifcover_is_raw_magic(hdr, hdr_len, 0)) lbl = "RAW";
             else if (is_epub_zip_header(hdr, hdr_len)) lbl = "EPUB";
             else if (is_zip_magic(hdr, hdr_len)) lbl = "ZIP";
@@ -281,6 +288,7 @@ static int detect_input_kind(const IfCoverInput *in, char *badge_label, size_t b
 
     if (hdr_len > 0) {
         int has_raw_ext = (ext && ifcover_is_supported_raw_ext(ext));
+        int has_audio_ext = (ext && ifcover_is_supported_audio_ext(ext));
         if (is_pdf_magic(hdr, hdr_len))
             return INPUT_KIND_PDF;
         if (ifcover_is_mobi_magic(hdr, hdr_len))
@@ -291,6 +299,8 @@ static int detect_input_kind(const IfCoverInput *in, char *badge_label, size_t b
             return INPUT_KIND_DWG;
         if (ifcover_is_dxf_magic(hdr, hdr_len))
             return INPUT_KIND_DXF;
+        if (ifcover_is_audio_magic(hdr, hdr_len, has_audio_ext))
+            return INPUT_KIND_AUDIO;
         if (ifcover_is_raw_magic(hdr, hdr_len, has_raw_ext))
             return INPUT_KIND_RAW;
         if (has_raw_ext && !is_archive_magic(hdr, hdr_len))
@@ -304,6 +314,7 @@ static int detect_input_kind(const IfCoverInput *in, char *badge_label, size_t b
         if (_wcsicmp(ext, L"fb2") == 0) return INPUT_KIND_FB2;
         if (_wcsicmp(ext, L"dwg") == 0) return INPUT_KIND_DWG;
         if (_wcsicmp(ext, L"dxf") == 0) return INPUT_KIND_DXF;
+        if (ifcover_is_supported_audio_ext(ext)) return INPUT_KIND_AUDIO;
         if (ifcover_is_supported_raw_ext(ext)) return INPUT_KIND_RAW;
     }
     return INPUT_KIND_ARCHIVE;
@@ -388,6 +399,8 @@ int WINAPI IsSupportedW(LPCWSTR filename, void *dw)
             return ifcover_is_dwg_magic(hdr, hdr_len);
         if (_wcsicmp(ext, L"dxf") == 0)
             return ifcover_is_dxf_magic(hdr, hdr_len);
+        if (ifcover_is_supported_audio_ext(ext))
+            return ifcover_is_audio_magic(hdr, hdr_len, 1);
         if (ifcover_is_supported_raw_ext(ext))
             return ifcover_is_raw_magic(hdr, hdr_len, 1);
         if (is_supported_office_ext(ext))
@@ -406,6 +419,8 @@ int WINAPI IsSupportedW(LPCWSTR filename, void *dw)
     if (ifcover_is_dwg_magic(hdr, hdr_len))
         return 1;
     if (ifcover_is_dxf_magic(hdr, hdr_len))
+        return 1;
+    if (ifcover_is_audio_magic(hdr, hdr_len, 0))
         return 1;
     if (ifcover_is_raw_magic(hdr, hdr_len, 0))
         return 1;
@@ -471,6 +486,8 @@ int WINAPI GetPictureInfoW(LPCWSTR buf, LONG_PTR len, unsigned int flag, Picture
         return ifcover_dxf_get_info(&in, lpInfo);
     if (kind == INPUT_KIND_RAW)
         return ifcover_raw_get_info(&in, lpInfo);
+    if (kind == INPUT_KIND_AUDIO)
+        return ifcover_audio_get_info(&in, lpInfo);
 
     return ifcover_archive_get_info(&in, lpInfo);
 }
@@ -527,6 +544,8 @@ static int get_image_common_w(
         err = ifcover_dxf_render(&in, is_preview, pHBInfo, pHBm);
     else if (kind == INPUT_KIND_RAW)
         err = ifcover_raw_render(&in, is_preview, pHBInfo, pHBm);
+    else if (kind == INPUT_KIND_AUDIO)
+        err = ifcover_audio_render(&in, is_preview, pHBInfo, pHBm);
     else
         err = ifcover_archive_render(&in, is_preview, pHBInfo, pHBm);
 

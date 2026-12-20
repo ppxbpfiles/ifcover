@@ -89,6 +89,12 @@ static void pick_badge_color(const char *label, uint8_t *r, uint8_t *g, uint8_t 
         _stricmp(label, "FFF") == 0 || _stricmp(label, "MEF") == 0 ||
         _stricmp(label, "MOS") == 0 || _stricmp(label, "RMF") == 0 ||
         _stricmp(label, "STI") == 0 || _stricmp(label, "RAW") == 0)      { *r = 63;  *g = 81;  *b = 181; return; }
+    if (_stricmp(label, "MP3") == 0 || _stricmp(label, "FLAC") == 0 ||
+        _stricmp(label, "M4A") == 0 || _stricmp(label, "M4B") == 0 ||
+        _stricmp(label, "OGG") == 0 || _stricmp(label, "OPUS") == 0 ||
+        _stricmp(label, "WMA") == 0 || _stricmp(label, "WAV") == 0 ||
+        _stricmp(label, "AIF") == 0 || _stricmp(label, "AIFF") == 0 ||
+        _stricmp(label, "AUDIO") == 0)                                   { *r = 46;  *g = 125; *b = 50;  return; }
     *r = 66; *g = 66; *b = 66;
 }
 

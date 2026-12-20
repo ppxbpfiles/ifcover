@@ -1,6 +1,6 @@
 # ifcover
 
-PDF・電子書籍（EPUB / AZW3 / MOBI / FB2）・AutoCAD 図面・Office 文書・各種書庫・デジタルカメラ RAW ファイルから表紙やプレビュー画像を返す Susie 画像プラグイン（`00IN`）です。
+PDF・電子書籍（EPUB / AZW3 / MOBI / FB2）・AutoCAD 図面・Office 文書・各種書庫・デジタルカメラ RAW・音声ファイルから表紙やカバーアートを返す Susie 画像プラグイン（`00IN`）です。
 64bit版（`ifcover.sph`）と 32bit版（`ifcover.spi`）の両方に対応しています。
 
 ## 対応形式
@@ -15,6 +15,7 @@ PDF・電子書籍（EPUB / AZW3 / MOBI / FB2）・AutoCAD 図面・Office 文�
 | Office 文書 | `.docx` / `.xlsx` / `.pptx` / `.odt` / `.ods` / `.odp` | ファイル内の埋め込みサムネイルのみ |
 | 書庫 | `.zip` / `.cbz` / `.rar` / `.cbr` / `.7z` / `.cb7` / `.cbt` / `.tar` / `.lzh` / `.lha` | 表紙優先または先頭画像 |
 | カメラ RAW | `.dng` / `.cr2` / `.cr3` / `.crw` / `.nef` / `.nrw` / `.arw` / `.sr2` / `.srf` / `.orf` / `.rw2` / `.raf` / `.pef` / `.rwl` / `.srw` / `.x3f` / `.mrw` / `.mdc` / `.dcr` / `.k25` / `.kdc` / `.erf` / `.iiq` / `.3fr` / `.fff` / `.mef` / `.mos` / `.rmf` / `.sti` / `.raw` | 埋め込みプレビュー画像（EXIF 向き補正あり・外部 DLL 不要）。埋め込みがない場合や別形式は代替処理へ回す |
+| 音声ファイル | `.mp3` / `.flac` / `.m4a` / `.m4b` / `.ogg` / `.opus` / `.wma` / `.wav` / `.aif` / `.aiff` | 埋め込みカバーアート（フロントカバー優先・外部 DLL 不要） |
 
 - 書庫内の対応画像形式: JPEG / PNG / BMP / GIF / TIFF / ICO / WebP / AVIF / HEIC / HEIF / JXL
 - 拡張子とファイル先頭の識別子の両方で判定するため、`.jar` や `.apk` などの ZIP 構造ファイルは対象外になります。
@@ -44,6 +45,9 @@ PDF・電子書籍（EPUB / AZW3 / MOBI / FB2）・AutoCAD 図面・Office 文�
   - TIFF / EXIF（SubIFD・MakerNote 含む）、Canon CR3（ISOBMFF）、Fujifilm RAF、Panasonic RW2、Olympus ORF、Canon CRW、Minolta MRW、Sigma X3F の各コンテナから、最も解像度の高い埋め込みプレビューを直接読み出して表示します（ファイル全体は読み込まず、必要な範囲のみ参照します）。
   - EXIF の向き情報（Orientation 1〜8）に従って回転・反転を自動補正します。
   - 埋め込みプレビューが JPEG 以外の形式（PNG / WebP / HEIC 等）や、埋め込みプレビューが存在しない RAW の場合は、WIC → 他の Susie プラグイン → ImageMagick の順に代替処理へ回します。
+- **音声カバーアート表示**:
+  - MP3（ID3v2.2 `PIC` / ID3v2.3・v2.4 `APIC`）、FLAC（`METADATA_BLOCK_PICTURE` / Vorbis Comment）、M4A / M4B（`moov` → `udta` → `meta` → `ilst` → `covr`）、Ogg Vorbis / Opus（Vorbis Comment 内の `METADATA_BLOCK_PICTURE` / `COVERART`）、WMA（ASF の拡張コンテンツ説明・メタデータライブラリ内の `WM/Picture`）、WAV / AIFF（`ID3 ` チャンク）から埋め込みカバーアートを取り出します。
+  - 複数の画像が埋め込まれている場合はフロントカバー（type 3）を優先し、カバーアートがないファイルは読み込み失敗としてスキップします。
 - **書庫内画像の選び方**:
   - `__MACOSX/`、ドット始まりの隠しファイル（`.DS_Store` / `._*` 等）、`Thumbs.db`、`desktop.ini`、暗号化エントリは除外します。
   - `PreferCoverName=1`（既定）時は、`cover` / `folder` / `front` / `title` / `hyoushi` / `表紙` を含むファイル名を表紙候補として優先します。
@@ -72,7 +76,7 @@ PDF・電子書籍（EPUB / AZW3 / MOBI / FB2）・AutoCAD 図面・Office 文�
 | その他の Susie `00IN` プラグイン | WIC 非対応画像の補助 | 任意 | 同じフォルダの `*.sph` / `*.spi` を自動検出（WebP / AVIF / HEIC / JXL 等） |
 | ImageMagick（`magick.exe` 等） | WIC 非対応画像の代替展開 | 任意（既定 OFF） | `UseImageMagick=1` 時にパイプ経由で呼び出し。ファイル名・パス・引数は `ifcover.ini` で変更可能 |
 
-AZW3 / MOBI / AZW / PRC / FB2 / DWG / DXF / カメラ RAW プレビューは外部 DLL なしで動作します。`pdfium.dll` と `7z.dll` は片方だけ配置しても、配置した側の形式は動作します。
+AZW3 / MOBI / AZW / PRC / FB2 / DWG / DXF / カメラ RAW プレビュー / 音声カバーアートは外部 DLL なしで動作します。`pdfium.dll` と `7z.dll` は片方だけ配置しても、配置した側の形式は動作します。
 
 ## 設定
 
