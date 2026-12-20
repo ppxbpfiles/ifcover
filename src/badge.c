@@ -27,12 +27,14 @@ static const Glyph5x7 g_font[] = {
     { 'G', { 0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F } },
     { 'H', { 0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 } },
     { 'I', { 0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E } },
+    { 'J', { 0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C } },
     { 'K', { 0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11 } },
     { 'L', { 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F } },
     { 'M', { 0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11 } },
     { 'N', { 0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11 } },
     { 'O', { 0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E } },
     { 'P', { 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10 } },
+    { 'Q', { 0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D } },
     { 'R', { 0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11 } },
     { 'S', { 0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E } },
     { 'T', { 0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04 } },
@@ -40,6 +42,7 @@ static const Glyph5x7 g_font[] = {
     { 'V', { 0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04 } },
     { 'W', { 0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11 } },
     { 'X', { 0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11 } },
+    { 'Y', { 0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04 } },
     { 'Z', { 0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F } }
 };
 
@@ -71,6 +74,21 @@ static void pick_badge_color(const char *label, uint8_t *r, uint8_t *g, uint8_t 
     if (_stricmp(label, "7Z") == 0  || _stricmp(label, "CB7") == 0)      { *r = 55;  *g = 71;  *b = 79;  return; }
     if (_stricmp(label, "CBT") == 0 || _stricmp(label, "TAR") == 0)      { *r = 109; *g = 76;  *b = 65;  return; }
     if (_stricmp(label, "LZH") == 0 || _stricmp(label, "LHA") == 0)      { *r = 85;  *g = 139; *b = 47;  return; }
+    if (_stricmp(label, "DNG") == 0 || _stricmp(label, "CR2") == 0 ||
+        _stricmp(label, "CR3") == 0 || _stricmp(label, "CRW") == 0 ||
+        _stricmp(label, "NEF") == 0 || _stricmp(label, "NRW") == 0 ||
+        _stricmp(label, "ARW") == 0 || _stricmp(label, "SR2") == 0 ||
+        _stricmp(label, "SRF") == 0 || _stricmp(label, "ORF") == 0 ||
+        _stricmp(label, "RW2") == 0 || _stricmp(label, "RAF") == 0 ||
+        _stricmp(label, "PEF") == 0 || _stricmp(label, "RWL") == 0 ||
+        _stricmp(label, "SRW") == 0 || _stricmp(label, "X3F") == 0 ||
+        _stricmp(label, "MRW") == 0 || _stricmp(label, "MDC") == 0 ||
+        _stricmp(label, "DCR") == 0 || _stricmp(label, "K25") == 0 ||
+        _stricmp(label, "KDC") == 0 || _stricmp(label, "ERF") == 0 ||
+        _stricmp(label, "IIQ") == 0 || _stricmp(label, "3FR") == 0 ||
+        _stricmp(label, "FFF") == 0 || _stricmp(label, "MEF") == 0 ||
+        _stricmp(label, "MOS") == 0 || _stricmp(label, "RMF") == 0 ||
+        _stricmp(label, "STI") == 0 || _stricmp(label, "RAW") == 0)      { *r = 63;  *g = 81;  *b = 181; return; }
     *r = 66; *g = 66; *b = 66;
 }
 

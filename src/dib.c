@@ -21,20 +21,29 @@ typedef int (WINAPI *SpiGetPictureFunc)(
     LPCSTR buf, LONG_PTR len, unsigned int flag,
     HLOCAL *pHBInfo, HLOCAL *pHBm,
     SUSIE_PROGRESS lpProgressCallback, LONG_PTR lData);
+typedef int (WINAPI *SpiGetPictureWFunc)(
+    LPCWSTR buf, LONG_PTR len, unsigned int flag,
+    HLOCAL *pHBInfo, HLOCAL *pHBm,
+    SUSIE_PROGRESS lpProgressCallback, LONG_PTR lData);
 typedef int (WINAPI *SpiGetPictureInfoFunc)(
     LPCSTR buf, LONG_PTR len, unsigned int flag, PictureInfo *lpInfo);
+typedef int (WINAPI *SpiGetPictureInfoWFunc)(
+    LPCWSTR buf, LONG_PTR len, unsigned int flag, PictureInfo *lpInfo);
 
 #define MAX_SIBLING_PLUGINS 64
 
 typedef struct SiblingPlugin {
-    HMODULE               mod;
-    SpiIsSupportedFunc    is_supported_a;
-    SpiIsSupportedWFunc   is_supported_w;
-    SpiGetPictureFunc     get_picture;
-    SpiGetPictureFunc     get_preview;
-    SpiGetPictureInfoFunc get_info;
-    char                  ext_filter[512];
-    wchar_t               filename[MAX_PATH];
+    HMODULE                mod;
+    SpiIsSupportedFunc     is_supported_a;
+    SpiIsSupportedWFunc    is_supported_w;
+    SpiGetPictureFunc      get_picture;
+    SpiGetPictureWFunc     get_picture_w;
+    SpiGetPictureFunc      get_preview;
+    SpiGetPictureWFunc     get_preview_w;
+    SpiGetPictureInfoFunc  get_info;
+    SpiGetPictureInfoWFunc get_info_w;
+    char                   ext_filter[512];
+    wchar_t                filename[MAX_PATH];
 } SiblingPlugin;
 
 static CRITICAL_SECTION g_sibling_cs;
@@ -232,8 +241,11 @@ static void ensure_sibling_plugins_loaded(void)
                 sp.is_supported_a = (SpiIsSupportedFunc)GetProcAddress(mod, "IsSupported");
                 sp.is_supported_w = (SpiIsSupportedWFunc)GetProcAddress(mod, "IsSupportedW");
                 sp.get_picture    = (SpiGetPictureFunc)GetProcAddress(mod, "GetPicture");
+                sp.get_picture_w  = (SpiGetPictureWFunc)GetProcAddress(mod, "GetPictureW");
                 sp.get_preview    = (SpiGetPictureFunc)GetProcAddress(mod, "GetPreview");
+                sp.get_preview_w  = (SpiGetPictureWFunc)GetProcAddress(mod, "GetPreviewW");
                 sp.get_info       = (SpiGetPictureInfoFunc)GetProcAddress(mod, "GetPictureInfo");
+                sp.get_info_w     = (SpiGetPictureInfoWFunc)GetProcAddress(mod, "GetPictureInfoW");
                 memcpy(sp.ext_filter, pexts, sizeof(sp.ext_filter));
                 sp.ext_filter[sizeof(sp.ext_filter) - 1] = '\0';
                 wcsncpy(sp.filename, fd.cFileName, MAX_PATH - 1);
@@ -404,10 +416,17 @@ static int resolve_im_exe(const wchar_t *spec, wchar_t *out, DWORD cap)
         return 0;
     }
 
-    /* Filename only (e.g. magick.exe): plugin dir -> parent dir -> PATH */
+    /* Filename only (e.g. magick.exe): plugin dir -> plugin\tools -> parent dir -> PATH */
     if (ifcover_get_plugin_dir(dir, (DWORD)(sizeof(dir) / sizeof(dir[0]))) > 0) {
         if (wcslen(dir) + wcslen(spec) + 1 < cap) {
             wcscpy(out, dir);
+            wcscat(out, spec);
+            if (GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES)
+                return 1;
+        }
+        if (wcslen(dir) + 6 + wcslen(spec) + 1 < cap) {
+            wcscpy(out, dir);
+            wcscat(out, L"tools\\");
             wcscat(out, spec);
             if (GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES)
                 return 1;
@@ -439,6 +458,9 @@ static void detect_im_ext(const uint8_t *data, size_t size, const wchar_t *hint_
         if ((data[0] == 0xFF && data[1] == 0x0A) ||
             memcmp(data, "\x00\x00\x00\x0CJXL ", 8) == 0)                     { wcsncpy(out, L"jxl",  cap - 1); return; }
         if (memcmp(data + 4, "ftyp", 4) == 0) {
+            if (memcmp(data + 8, "crx ", 4) == 0) {
+                wcsncpy(out, L"cr3", cap - 1); return;
+            }
             if (memcmp(data + 8, "avif", 4) == 0 || memcmp(data + 8, "avis", 4) == 0) {
                 wcsncpy(out, L"avif", cap - 1); return;
             }
@@ -1448,4 +1470,550 @@ cleanup:
 
 fallback_plugins:
     return run_fallbacks(data, size, 1, 0, hint_name, lpInfo, NULL, NULL);
+}
+
+/* -------------------------------------------------------------------------
+ * EXIF Orientation transform (2..8) for 24bpp / 32bpp Susie DIBs
+ * ------------------------------------------------------------------------- */
+
+int ifcover_dib_apply_orientation(HLOCAL *pHBInfo, HLOCAL *pHBm, int orientation)
+{
+    BITMAPINFO *sbmi, *dbmi;
+    const uint8_t *sbits;
+    uint8_t *dbits;
+    int sw, sh, bpp, top_down, dw, dh;
+    size_t sstride, dstride, dbytes, px_bytes;
+    HLOCAL hNewInfo = NULL, hNewBm = NULL;
+    int sy, sx;
+
+    if (!pHBInfo || !pHBm || !*pHBInfo || !*pHBm)
+        return SPI_OTHER_ERROR;
+    if (orientation < 2 || orientation > 8)
+        return SPI_ALL_RIGHT;
+
+    sbmi = (BITMAPINFO *)LocalLock(*pHBInfo);
+    sbits = (const uint8_t *)LocalLock(*pHBm);
+    if (!sbmi || !sbits) {
+        if (sbmi) LocalUnlock(*pHBInfo);
+        if (sbits) LocalUnlock(*pHBm);
+        return SPI_MEMORY_ERROR;
+    }
+
+    sw = sbmi->bmiHeader.biWidth;
+    sh = sbmi->bmiHeader.biHeight;
+    top_down = (sh < 0);
+    if (sh < 0) sh = -sh;
+    bpp = sbmi->bmiHeader.biBitCount;
+
+    if (sbmi->bmiHeader.biCompression != BI_RGB ||
+        (bpp != 24 && bpp != 32) || sw <= 0 || sh <= 0) {
+        LocalUnlock(*pHBInfo);
+        LocalUnlock(*pHBm);
+        return SPI_ALL_RIGHT;
+    }
+
+    dw = (orientation >= 5) ? sh : sw;
+    dh = (orientation >= 5) ? sw : sh;
+    px_bytes = (size_t)(bpp / 8);
+    sstride = (size_t)(((uint64_t)sw * px_bytes + 3ULL) & ~3ULL);
+    dstride = (size_t)(((uint64_t)dw * px_bytes + 3ULL) & ~3ULL);
+    if ((uint64_t)dstride * (uint64_t)dh > (256ULL * 1024ULL * 1024ULL)) {
+        LocalUnlock(*pHBInfo);
+        LocalUnlock(*pHBm);
+        return SPI_NO_MEMORY;
+    }
+    dbytes = dstride * (size_t)dh;
+
+    hNewInfo = LocalAlloc(LMEM_MOVEABLE | LMEM_ZEROINIT, sizeof(BITMAPINFOHEADER));
+    hNewBm = LocalAlloc(LMEM_MOVEABLE | LMEM_ZEROINIT, dbytes);
+    if (!hNewInfo || !hNewBm) {
+        if (hNewInfo) LocalFree(hNewInfo);
+        if (hNewBm) LocalFree(hNewBm);
+        LocalUnlock(*pHBInfo);
+        LocalUnlock(*pHBm);
+        return SPI_NO_MEMORY;
+    }
+
+    dbmi = (BITMAPINFO *)LocalLock(hNewInfo);
+    dbits = (uint8_t *)LocalLock(hNewBm);
+    if (!dbmi || !dbits) {
+        if (dbmi) LocalUnlock(hNewInfo);
+        if (dbits) LocalUnlock(hNewBm);
+        LocalFree(hNewInfo);
+        LocalFree(hNewBm);
+        LocalUnlock(*pHBInfo);
+        LocalUnlock(*pHBm);
+        return SPI_MEMORY_ERROR;
+    }
+
+    dbmi->bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    dbmi->bmiHeader.biWidth = dw;
+    dbmi->bmiHeader.biHeight = dh; /* Bottom-up standard Susie DIB */
+    dbmi->bmiHeader.biPlanes = 1;
+    dbmi->bmiHeader.biBitCount = (WORD)bpp;
+    dbmi->bmiHeader.biCompression = BI_RGB;
+    dbmi->bmiHeader.biSizeImage = (DWORD)dbytes;
+
+    for (sy = 0; sy < sh; sy++) {
+        int srow_idx = top_down ? sy : (sh - 1 - sy);
+        const uint8_t *srow = sbits + (size_t)srow_idx * sstride;
+        for (sx = 0; sx < sw; sx++) {
+            int dx, dy, drow_idx;
+            const uint8_t *sp = srow + (size_t)sx * px_bytes;
+            uint8_t *dp;
+
+            switch (orientation) {
+            case 2: dx = sw - 1 - sx; dy = sy;          break;
+            case 3: dx = sw - 1 - sx; dy = sh - 1 - sy; break;
+            case 4: dx = sx;          dy = sh - 1 - sy; break;
+            case 5: dx = sy;          dy = sx;          break;
+            case 6: dx = sh - 1 - sy; dy = sx;          break;
+            case 7: dx = sh - 1 - sy; dy = sw - 1 - sx; break;
+            case 8: dx = sy;          dy = sw - 1 - sx; break;
+            default: dx = sx;         dy = sy;          break;
+            }
+
+            drow_idx = dh - 1 - dy;
+            dp = dbits + (size_t)drow_idx * dstride + (size_t)dx * px_bytes;
+            dp[0] = sp[0];
+            dp[1] = sp[1];
+            dp[2] = sp[2];
+            if (px_bytes == 4) dp[3] = sp[3];
+        }
+    }
+
+    LocalUnlock(hNewInfo);
+    LocalUnlock(hNewBm);
+    LocalUnlock(*pHBInfo);
+    LocalUnlock(*pHBm);
+
+    LocalFree(*pHBInfo);
+    LocalFree(*pHBm);
+    *pHBInfo = hNewInfo;
+    *pHBm = hNewBm;
+    return SPI_ALL_RIGHT;
+}
+
+/* -------------------------------------------------------------------------
+ * RAW fallback decoder (WIC -> sibling Susie 00IN -> ImageMagick)
+ * Uses direct file path when available to avoid loading 50MB+ RAWs into RAM.
+ * ------------------------------------------------------------------------- */
+
+static int try_wic_file(
+    const wchar_t *path,
+    int want_info_only,
+    int max_size,
+    PictureInfo *lpInfo,
+    HLOCAL *pHBInfo,
+    HLOCAL *pHBm)
+{
+    HRESULT hrCom, hr;
+    BOOL needUninit = FALSE;
+    IWICImagingFactory *factory = NULL;
+    IWICBitmapDecoder *decoder = NULL;
+    IWICBitmapFrameDecode *frame = NULL;
+    IWICBitmapScaler *scaler = NULL;
+    IWICFormatConverter *converter = NULL;
+    IWICBitmapSource *source = NULL;
+    UINT w = 0, h = 0, out_w, out_h;
+    uint8_t *bgra = NULL;
+    int ret = SPI_NOT_SUPPORT;
+
+    if (!path || !path[0])
+        return SPI_NOT_SUPPORT;
+
+    hrCom = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    if (hrCom == S_OK || hrCom == S_FALSE) {
+        needUninit = TRUE;
+    } else if (hrCom != RPC_E_CHANGED_MODE) {
+        return SPI_NOT_SUPPORT;
+    }
+
+    hr = CoCreateInstance(
+        &CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
+        &IID_IWICImagingFactory, (void **)&factory);
+    if (FAILED(hr) || !factory)
+        goto cleanup;
+
+    hr = IWICImagingFactory_CreateDecoderFromFilename(
+        factory, path, NULL, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder);
+    if (FAILED(hr) || !decoder)
+        goto cleanup;
+
+    hr = IWICBitmapDecoder_GetFrame(decoder, 0, &frame);
+    if (FAILED(hr) || !frame)
+        goto cleanup;
+
+    hr = IWICBitmapFrameDecode_GetSize(frame, &w, &h);
+    if (FAILED(hr) || w == 0 || h == 0 || w > 32768 || h > 32768)
+        goto cleanup;
+
+    if (want_info_only) {
+        memset(lpInfo, 0, sizeof(*lpInfo));
+        lpInfo->width = (long)w;
+        lpInfo->height = (long)h;
+        lpInfo->colorDepth = 24;
+        ret = SPI_ALL_RIGHT;
+        goto cleanup;
+    }
+
+    out_w = w;
+    out_h = h;
+    source = (IWICBitmapSource *)frame;
+    if (max_size > 0 && ((int)w > max_size || (int)h > max_size)) {
+        if (w >= h) {
+            out_w = (UINT)max_size;
+            out_h = (UINT)(((uint64_t)h * (uint64_t)max_size + w / 2) / w);
+        } else {
+            out_h = (UINT)max_size;
+            out_w = (UINT)(((uint64_t)w * (uint64_t)max_size + h / 2) / h);
+        }
+        if (out_w < 1) out_w = 1;
+        if (out_h < 1) out_h = 1;
+        hr = IWICImagingFactory_CreateBitmapScaler(factory, &scaler);
+        if (SUCCEEDED(hr) && scaler &&
+            SUCCEEDED(IWICBitmapScaler_Initialize(scaler, source, out_w, out_h, WICBitmapInterpolationModeLinear))) {
+            source = (IWICBitmapSource *)scaler;
+        } else {
+            out_w = w;
+            out_h = h;
+        }
+    }
+
+    hr = IWICImagingFactory_CreateFormatConverter(factory, &converter);
+    if (FAILED(hr) || !converter)
+        goto cleanup;
+    hr = IWICFormatConverter_Initialize(
+        converter, source, &GUID_WICPixelFormat32bppBGRA,
+        WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom);
+    if (FAILED(hr))
+        goto cleanup;
+
+    {
+        size_t stride = (size_t)out_w * 4;
+        size_t sz = stride * (size_t)out_h;
+        if ((uint64_t)stride * (uint64_t)out_h > (256ULL * 1024ULL * 1024ULL)) {
+            ret = SPI_NO_MEMORY;
+            goto cleanup;
+        }
+        bgra = (uint8_t *)malloc(sz);
+        if (!bgra) {
+            ret = SPI_NO_MEMORY;
+            goto cleanup;
+        }
+        hr = IWICFormatConverter_CopyPixels(converter, NULL, (UINT)stride, (UINT)sz, bgra);
+        if (SUCCEEDED(hr))
+            ret = dib_from_bgra32_topdown(bgra, (int)out_w, (int)out_h, (int)stride, pHBInfo, pHBm);
+    }
+
+cleanup:
+    if (bgra) free(bgra);
+    if (converter) IWICFormatConverter_Release(converter);
+    if (scaler) IWICBitmapScaler_Release(scaler);
+    if (frame) IWICBitmapFrameDecode_Release(frame);
+    if (decoder) IWICBitmapDecoder_Release(decoder);
+    if (factory) IWICImagingFactory_Release(factory);
+    if (needUninit) CoUninitialize();
+    return ret;
+}
+
+static int try_sibling_plugins_file(
+    const IfCoverConfig *cfg,
+    const wchar_t *path,
+    int want_info_only,
+    int max_size,
+    PictureInfo *lpInfo,
+    HLOCAL *pHBInfo,
+    HLOCAL *pHBm)
+{
+    uint8_t hdr[2048];
+    char path_a[MAX_PATH * 2];
+    char ext_a[32] = "";
+    int pass, i;
+    int ret = SPI_NOT_SUPPORT;
+    HANDLE h;
+    DWORD got = 0;
+
+    if (!path || !path[0])
+        return SPI_NOT_SUPPORT;
+
+    if (InterlockedIncrement(&g_fallback_depth) > 1) {
+        InterlockedDecrement(&g_fallback_depth);
+        return SPI_NOT_SUPPORT;
+    }
+
+    ensure_sibling_plugins_loaded();
+    if (g_num_siblings == 0) {
+        InterlockedDecrement(&g_fallback_depth);
+        return SPI_NOT_SUPPORT;
+    }
+
+    memset(hdr, 0, sizeof(hdr));
+    h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        ReadFile(h, hdr, sizeof(hdr), &got, NULL);
+        CloseHandle(h);
+    }
+    if (got < 4) {
+        InterlockedDecrement(&g_fallback_depth);
+        return SPI_NOT_SUPPORT;
+    }
+
+    path_a[0] = '\0';
+    WideCharToMultiByte(CP_ACP, 0, path, -1, path_a, sizeof(path_a), NULL, NULL);
+    extract_ext_ascii(path, ext_a, sizeof(ext_a));
+
+    for (pass = 0; pass < 2; pass++) {
+        for (i = 0; i < g_num_siblings; i++) {
+            const SiblingPlugin *sp = &g_siblings[i];
+            int ext_match = (ext_a[0] != '\0') && ext_list_contains_a(sp->ext_filter, ext_a);
+            if ((pass == 0 && !ext_match) || (pass == 1 && ext_match))
+                continue;
+            if (cfg && is_plugin_excluded_w(sp->filename, cfg->susie_exclude))
+                continue;
+            if (!sibling_plugin_supports(sp, path, path_a, hdr))
+                continue;
+
+            if (want_info_only) {
+                int r = SPI_NOT_SUPPORT;
+                if (sp->get_info_w)
+                    r = sp->get_info_w(path, 0, SPI_INPUT_DISK, lpInfo);
+                else if (sp->get_info && path_a[0])
+                    r = sp->get_info(path_a, 0, SPI_INPUT_DISK, lpInfo);
+                if (r == SPI_ALL_RIGHT && lpInfo->width > 0 && lpInfo->height > 0) {
+                    ret = SPI_ALL_RIGHT;
+                    goto done;
+                }
+            } else {
+                int r = SPI_NOT_SUPPORT;
+                if (max_size > 0 && (sp->get_preview_w || sp->get_preview)) {
+                    *pHBInfo = NULL;
+                    *pHBm = NULL;
+                    if (sp->get_preview_w)
+                        r = sp->get_preview_w(path, 0, SPI_INPUT_DISK, pHBInfo, pHBm, NULL, 0);
+                    else if (path_a[0])
+                        r = sp->get_preview(path_a, 0, SPI_INPUT_DISK, pHBInfo, pHBm, NULL, 0);
+                    if (r == SPI_ALL_RIGHT && *pHBInfo && *pHBm) {
+                        ret = SPI_ALL_RIGHT;
+                        goto done;
+                    }
+                    if (*pHBInfo) { LocalFree(*pHBInfo); *pHBInfo = NULL; }
+                    if (*pHBm)    { LocalFree(*pHBm);    *pHBm = NULL; }
+                }
+                if (sp->get_picture_w || sp->get_picture) {
+                    *pHBInfo = NULL;
+                    *pHBm = NULL;
+                    if (sp->get_picture_w)
+                        r = sp->get_picture_w(path, 0, SPI_INPUT_DISK, pHBInfo, pHBm, NULL, 0);
+                    else if (path_a[0])
+                        r = sp->get_picture(path_a, 0, SPI_INPUT_DISK, pHBInfo, pHBm, NULL, 0);
+                    if (r == SPI_ALL_RIGHT && *pHBInfo && *pHBm) {
+                        ret = SPI_ALL_RIGHT;
+                        goto done;
+                    }
+                    if (*pHBInfo) { LocalFree(*pHBInfo); *pHBInfo = NULL; }
+                    if (*pHBm)    { LocalFree(*pHBm);    *pHBm = NULL; }
+                }
+            }
+        }
+    }
+
+done:
+    InterlockedDecrement(&g_fallback_depth);
+    return ret;
+}
+
+static int try_imagemagick_file_raw(
+    const IfCoverConfig *cfg,
+    const wchar_t *path,
+    int want_info_only,
+    int max_size,
+    PictureInfo *lpInfo,
+    HLOCAL *pHBInfo,
+    HLOCAL *pHBm)
+{
+    wchar_t exe_path[MAX_PATH * 2];
+    wchar_t ext_w[16];
+    wchar_t cmdline[2048];
+    wchar_t in_tok[MAX_PATH * 2 + 16];
+    wchar_t resize_tok[64];
+    wchar_t max_tok[32];
+    size_t pos = 0;
+    const wchar_t *p;
+    int has_dng_wb, has_auto_orient;
+    SECURITY_ATTRIBUTES sa;
+    HANDLE hOutRd = NULL, hOutWr = NULL, hNul = INVALID_HANDLE_VALUE;
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    ImReaderCtx rctx;
+    HANDLE hRdThread = NULL;
+    DWORD wait_res, exit_code = 1;
+    int ret = SPI_NOT_SUPPORT;
+
+    if (!cfg || !cfg->use_imagemagick || !path || !path[0])
+        return SPI_NOT_SUPPORT;
+    if (!resolve_im_exe(cfg->im_exe, exe_path, (DWORD)(sizeof(exe_path) / sizeof(exe_path[0]))))
+        return SPI_NOT_SUPPORT;
+
+    ext_w[0] = L'\0';
+    detect_im_ext((const uint8_t *)"", 0, path, ext_w, sizeof(ext_w) / sizeof(ext_w[0]));
+
+    if (wcslen(path) + 4 >= (sizeof(in_tok) / sizeof(in_tok[0])))
+        return SPI_NOT_SUPPORT;
+    swprintf(in_tok, sizeof(in_tok) / sizeof(in_tok[0]), L"\"%ls\"", path);
+
+    if (!want_info_only && max_size > 0) {
+        swprintf(resize_tok, 64, L"-thumbnail \"%dx%d>\"", max_size, max_size);
+        swprintf(max_tok, 32, L"%d", max_size);
+    } else {
+        resize_tok[0] = L'\0';
+        wcscpy(max_tok, L"0");
+    }
+
+    has_dng_wb = (wcsstr(cfg->im_args, L"dng:use-camera-wb") != NULL);
+    has_auto_orient = (wcsstr(cfg->im_args, L"-auto-orient") != NULL);
+
+    append_w(cmdline, sizeof(cmdline) / sizeof(cmdline[0]), &pos, L"\"");
+    append_w(cmdline, sizeof(cmdline) / sizeof(cmdline[0]), &pos, exe_path);
+    append_w(cmdline, sizeof(cmdline) / sizeof(cmdline[0]), &pos, L"\" ");
+    if (!has_dng_wb)
+        append_w(cmdline, sizeof(cmdline) / sizeof(cmdline[0]), &pos, L"-define dng:use-camera-wb=true ");
+
+    p = cfg->im_args;
+    while (*p && pos + 1 < (sizeof(cmdline) / sizeof(cmdline[0]))) {
+        if (wcsncmp(p, L"{in}", 4) == 0) {
+            append_w(cmdline, sizeof(cmdline) / sizeof(cmdline[0]), &pos, in_tok);
+            if (!has_auto_orient)
+                append_w(cmdline, sizeof(cmdline) / sizeof(cmdline[0]), &pos, L" -auto-orient");
+            p += 4;
+        } else if (wcsncmp(p, L"{ext}", 5) == 0) {
+            append_w(cmdline, sizeof(cmdline) / sizeof(cmdline[0]), &pos, ext_w);
+            p += 5;
+        } else if (wcsncmp(p, L"{resize}", 8) == 0) {
+            append_w(cmdline, sizeof(cmdline) / sizeof(cmdline[0]), &pos, resize_tok);
+            p += 8;
+        } else if (wcsncmp(p, L"{max}", 5) == 0) {
+            append_w(cmdline, sizeof(cmdline) / sizeof(cmdline[0]), &pos, max_tok);
+            p += 5;
+        } else {
+            cmdline[pos++] = *p++;
+            cmdline[pos] = L'\0';
+        }
+    }
+
+    memset(&sa, 0, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    if (!CreatePipe(&hOutRd, &hOutWr, &sa, 0))
+        return SPI_OTHER_ERROR;
+    SetHandleInformation(hOutRd, HANDLE_FLAG_INHERIT, 0);
+
+    hNul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = (hNul != INVALID_HANDLE_VALUE) ? hNul : NULL;
+    si.hStdOutput = hOutWr;
+    si.hStdError = (hNul != INVALID_HANDLE_VALUE) ? hNul : hOutWr;
+
+    if (!CreateProcessW(exe_path, cmdline, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        CloseHandle(hOutRd);
+        CloseHandle(hOutWr);
+        if (hNul != INVALID_HANDLE_VALUE) CloseHandle(hNul);
+        return SPI_NOT_SUPPORT;
+    }
+
+    CloseHandle(hOutWr);
+    if (hNul != INVALID_HANDLE_VALUE) CloseHandle(hNul);
+
+    memset(&rctx, 0, sizeof(rctx));
+    rctx.hPipe = hOutRd;
+    rctx.max_bytes = 64ULL * 1024ULL * 1024ULL;
+
+    hRdThread = CreateThread(NULL, 0, im_reader_thread, &rctx, 0, NULL);
+    if (!hRdThread) {
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(hOutRd);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return SPI_NO_MEMORY;
+    }
+
+    wait_res = WaitForSingleObject(pi.hProcess, (DWORD)cfg->im_timeout_ms);
+    if (wait_res != WAIT_OBJECT_0) {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 2000);
+    } else {
+        GetExitCodeProcess(pi.hProcess, &exit_code);
+    }
+
+    WaitForSingleObject(hRdThread, 2000);
+    CloseHandle(hRdThread);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    if (wait_res == WAIT_OBJECT_0 && exit_code == 0 && !rctx.overflow && rctx.buf && rctx.size > 0)
+        ret = parse_bmp_to_susie(rctx.buf, rctx.size, want_info_only, lpInfo, pHBInfo, pHBm);
+
+    free(rctx.buf);
+    return ret;
+}
+
+int ifcover_decode_raw_fallback(
+    const IfCoverInput *in,
+    int want_info_only,
+    int max_size,
+    PictureInfo *lpInfo,
+    HLOCAL *pHBInfo,
+    HLOCAL *pHBm)
+{
+    IfCoverConfig cfg;
+    int ret;
+
+    if (!in)
+        return SPI_NOT_SUPPORT;
+
+    /* Disk file without offset: avoid loading 50MB+ RAW into memory */
+    if (!in->is_memory && in->path && in->path[0] && in->offset == 0) {
+        /* 1. WIC (supports RAW natively when Windows Raw Image Extension is installed) */
+        ret = try_wic_file(in->path, want_info_only, max_size, lpInfo, pHBInfo, pHBm);
+        if (ret == SPI_ALL_RIGHT)
+            return SPI_ALL_RIGHT;
+
+        /* 2. Configured fallback decoders (sibling Susie 00IN / ImageMagick) */
+        ifcover_get_config(&cfg);
+        if (cfg.fallback_order == IFCOVER_FALLBACK_NONE)
+            return SPI_NOT_SUPPORT;
+
+        if (cfg.fallback_order == IFCOVER_FALLBACK_MAGICK_ONLY) {
+            return try_imagemagick_file_raw(&cfg, in->path, want_info_only, max_size, lpInfo, pHBInfo, pHBm);
+        }
+        if (cfg.fallback_order == IFCOVER_FALLBACK_MAGICK_FIRST) {
+            ret = try_imagemagick_file_raw(&cfg, in->path, want_info_only, max_size, lpInfo, pHBInfo, pHBm);
+            if (ret == SPI_ALL_RIGHT)
+                return SPI_ALL_RIGHT;
+            return try_sibling_plugins_file(&cfg, in->path, want_info_only, max_size, lpInfo, pHBInfo, pHBm);
+        }
+
+        /* Default: IFCOVER_FALLBACK_SUSIE_FIRST */
+        ret = try_sibling_plugins_file(&cfg, in->path, want_info_only, max_size, lpInfo, pHBInfo, pHBm);
+        if (ret == SPI_ALL_RIGHT)
+            return SPI_ALL_RIGHT;
+        return try_imagemagick_file_raw(&cfg, in->path, want_info_only, max_size, lpInfo, pHBInfo, pHBm);
+    }
+
+    /* Memory input (or embedded offset): use memory decode pipeline */
+    if (in->is_memory && in->mem && in->mem_size > 0) {
+        if (want_info_only)
+            return ifcover_decode_image_info(in->mem, in->mem_size, L"raw.dng", lpInfo);
+        return ifcover_decode_image_dib(in->mem, in->mem_size, max_size, L"raw.dng", pHBInfo, pHBm);
+    }
+
+    return SPI_NOT_SUPPORT;
 }

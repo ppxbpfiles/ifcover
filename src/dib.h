@@ -33,4 +33,17 @@ int ifcover_decode_image_info(
     const wchar_t *hint_name,
     PictureInfo *lpInfo);
 
+/* Applies EXIF Orientation (2..8) in-place to a 24bpp/32bpp Susie DIB */
+int ifcover_dib_apply_orientation(HLOCAL *pHBInfo, HLOCAL *pHBm, int orientation);
+
+/* Fallback decoder for RAW files when no embedded preview is usable:
+   tries WIC, then configured sibling Susie 00IN plugins and/or ImageMagick. */
+int ifcover_decode_raw_fallback(
+    const IfCoverInput *in,
+    int want_info_only,
+    int max_size,
+    PictureInfo *lpInfo,
+    HLOCAL *pHBInfo,
+    HLOCAL *pHBm);
+
 #endif /* IFCOVER_DIB_H */

@@ -1,6 +1,6 @@
 # ifcover
 
-PDF・電子書籍（EPUB / AZW3 / MOBI / FB2）・各種書庫ファイルから表紙または先頭画像を返す Susie 画像プラグイン（`00IN`）です。
+PDF・電子書籍（EPUB / AZW3 / MOBI / FB2）・AutoCAD 図面・Office 文書・各種書庫・デジタルカメラ RAW ファイルから表紙やプレビュー画像を返す Susie 画像プラグイン（`00IN`）です。
 64bit版（`ifcover.sph`）と 32bit版（`ifcover.spi`）の両方に対応しています。
 
 ## 対応形式
@@ -14,6 +14,7 @@ PDF・電子書籍（EPUB / AZW3 / MOBI / FB2）・各種書庫ファイルか�
 | AutoCAD 図面 | `.dwg` / `.dxf` | DWG: 埋め込み PNG / BMP、DXF: 埋め込みサムネイルまたは主要 2D 図形の簡易線画（外部 DLL 不要） |
 | Office 文書 | `.docx` / `.xlsx` / `.pptx` / `.odt` / `.ods` / `.odp` | ファイル内の埋め込みサムネイルのみ |
 | 書庫 | `.zip` / `.cbz` / `.rar` / `.cbr` / `.7z` / `.cb7` / `.cbt` / `.tar` / `.lzh` / `.lha` | 表紙優先または先頭画像 |
+| カメラ RAW | `.dng` / `.cr2` / `.cr3` / `.crw` / `.nef` / `.nrw` / `.arw` / `.sr2` / `.srf` / `.orf` / `.rw2` / `.raf` / `.pef` / `.rwl` / `.srw` / `.x3f` / `.mrw` / `.mdc` / `.dcr` / `.k25` / `.kdc` / `.erf` / `.iiq` / `.3fr` / `.fff` / `.mef` / `.mos` / `.rmf` / `.sti` / `.raw` | 埋め込みプレビュー画像（EXIF 向き補正あり・外部 DLL 不要）。埋め込みがない場合や別形式は代替処理へ回す |
 
 - 書庫内の対応画像形式: JPEG / PNG / BMP / GIF / TIFF / ICO / WebP / AVIF / HEIC / HEIF / JXL
 - 拡張子とファイル先頭の識別子の両方で判定するため、`.jar` や `.apk` などの ZIP 構造ファイルは対象外になります。
@@ -39,6 +40,10 @@ PDF・電子書籍（EPUB / AZW3 / MOBI / FB2）・各種書庫ファイルか�
 - **DWG / DXF 表示**:
   - `.dwg`: AutoCAD R13〜2025（`AC1012`〜`AC1032`）のヘッダから埋め込みプレビュー（PNG / BMP）を取り出します。
   - `.dxf`: `THUMBNAILIMAGE` セクションがあればそれを取り出し、無ければ ASCII DXF の主要 2D 図形（`LINE` / `LWPOLYLINE` / `POLYLINE` / `CIRCLE` / `ARC` / `ELLIPSE` / `SPLINE` / `SOLID` / `3DFACE` / `INSERT`）を簡易線画で描画します（文字・ハッチング・Binary DXF は非対応）。
+- **カメラ RAW プレビュー表示**:
+  - TIFF / EXIF（SubIFD・MakerNote 含む）、Canon CR3（ISOBMFF）、Fujifilm RAF、Panasonic RW2、Olympus ORF、Canon CRW、Minolta MRW、Sigma X3F の各コンテナから、最も解像度の高い埋め込みプレビューを直接読み出して表示します（ファイル全体は読み込まず、必要な範囲のみ参照します）。
+  - EXIF の向き情報（Orientation 1〜8）に従って回転・反転を自動補正します。
+  - 埋め込みプレビューが JPEG 以外の形式（PNG / WebP / HEIC 等）や、埋め込みプレビューが存在しない RAW の場合は、WIC → 他の Susie プラグイン → ImageMagick の順に代替処理へ回します。
 - **書庫内画像の選び方**:
   - `__MACOSX/`、ドット始まりの隠しファイル（`.DS_Store` / `._*` 等）、`Thumbs.db`、`desktop.ini`、暗号化エントリは除外します。
   - `PreferCoverName=1`（既定）時は、`cover` / `folder` / `front` / `title` / `hyoushi` / `表紙` を含むファイル名を表紙候補として優先します。
@@ -67,7 +72,7 @@ PDF・電子書籍（EPUB / AZW3 / MOBI / FB2）・各種書庫ファイルか�
 | その他の Susie `00IN` プラグイン | WIC 非対応画像の補助 | 任意 | 同じフォルダの `*.sph` / `*.spi` を自動検出（WebP / AVIF / HEIC / JXL 等） |
 | ImageMagick（`magick.exe` 等） | WIC 非対応画像の代替展開 | 任意（既定 OFF） | `UseImageMagick=1` 時にパイプ経由で呼び出し。ファイル名・パス・引数は `ifcover.ini` で変更可能 |
 
-AZW3 / MOBI / AZW / PRC / FB2 / DWG / DXF は外部 DLL なしで動作します。`pdfium.dll` と `7z.dll` は片方だけ配置しても、配置した側の形式は動作します。
+AZW3 / MOBI / AZW / PRC / FB2 / DWG / DXF / カメラ RAW プレビューは外部 DLL なしで動作します。`pdfium.dll` と `7z.dll` は片方だけ配置しても、配置した側の形式は動作します。
 
 ## 設定
 
@@ -102,7 +107,7 @@ ImageMagickTimeoutMs=10000
 | `FallbackOrder` | `susie` | `susie` / `magick` / `magick_only` / `none` | WIC 失敗時の代替順（`susie`: Susie→ImageMagick、`magick`: ImageMagick→Susie、`magick_only`: ImageMagick のみ、`none`: 代替なし） |
 | `SusieExclude` | 空欄 | `;` 区切りのプラグイン名 | 自動探索から除外する Susie プラグイン名（例: `ifbad.sph;ifgif.sph`、拡張子省略も可） |
 | `UseImageMagick` | `0` | `0` / `1` | `1`: WIC 失敗時の代替として ImageMagick を有効化 |
-| `ImageMagickExe` | `magick.exe` | ファイル名またはパス | 実行ファイル名のみ指定時はプラグイン同フォルダ → 親フォルダ → `PATH` から自動検出。パス指定も可 |
+| `ImageMagickExe` | `magick.exe` | ファイル名またはパス | 実行ファイル名のみ指定時はプラグイン同フォルダ → `tools\` → 親フォルダ → `PATH` から自動検出。パス指定も可 |
 | `ImageMagickArgs` | 上記参照 | コマンドライン雛形 | `{in}`（`webp:-[0]` 等の入力指定）、`{ext}`（拡張子）、`{resize}`（`GetPreview` 時の縮小指定）、`{max}`（最大辺数値）を展開 |
 | `ImageMagickTimeoutMs` | `10000` | `500`〜`120000` | 外部プロセスのタイムアウト時間（ミリ秒） |
 
