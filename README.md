@@ -106,21 +106,6 @@ ImageMagickTimeoutMs=10000
 | `ImageMagickArgs` | 上記参照 | コマンドライン雛形 | `{in}`（`webp:-[0]` 等の入力指定）、`{ext}`（拡張子）、`{resize}`（`GetPreview` 時の縮小指定）、`{max}`（最大辺数値）を展開 |
 | `ImageMagickTimeoutMs` | `10000` | `500`〜`120000` | 外部プロセスのタイムアウト時間（ミリ秒） |
 
-## PPx での設定例
-
-`P_susie` に以下のように登録します（`B001` は自動判別を有効にした画像プラグイン指定です）。
-
-```ini
-P_susie = {
-ifcover.sph = B001,*.PDF;*.EPUB;*.AZW3;*.MOBI;*.AZW;*.PRC;*.FB2;*.DWG;*.DXF;*.DOCX;*.XLSX;*.PPTX;*.ODT;*.ODS;*.ODP;*.ZIP;*.CBZ;*.RAR;*.CBR;*.7Z;*.CB7;*.CBT;*.TAR;*.LZH;*.LHA
-}
-```
-
-### 注意点
-
-- 書庫の拡張子（`*.ZIP` / `*.RAR` 等）を画像プラグインとして登録すると、PPc で `Enter` を押して書庫の中に入る動作はそのままですが、PPv（`V` キー等）で書庫を開いた場合は中身の一覧ではなく表紙画像が表示されます。
-- 登録後は PPx の再起動、または仮想ディレクトリ（VFS）の再読み込みで反映されます。
-
 ## ビルド方法
 
 Linux（Ubuntu / Debian 等）上の MinGW-w64 クロスコンパイラで 64bit / 32bit 両方をビルドできます。
