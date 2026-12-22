@@ -8,11 +8,12 @@ LDFLAGS := -shared -static-libgcc -Wl,--kill-at -Wl,--enable-stdcall-fixup
 LIBS := -luser32 -lole32 -loleaut32 -luuid -lwindowscodecs
 
 SRCS := src/ifcover.c src/config.c src/config_dlg.c src/dib.c src/badge.c \
-        src/pdf_handler.c src/archive_handler.c src/mobi_handler.c src/fb2_handler.c \
-        src/cad_handler.c src/raw_handler.c src/audio_handler.c
+        src/pdf_handler.c src/zip_reader.c src/archive_handler.c src/mobi_handler.c \
+        src/fb2_handler.c src/cad_handler.c src/raw_handler.c src/audio_handler.c \
+        src/thumb_handler.c
 DEF  := src/ifcover.def
 
-VERSION ?= v1.2.0
+VERSION ?= v1.3.0
 
 .PHONY: all clean x64 x86 deps dist
 

@@ -1,4 +1,5 @@
 #include "archive_handler.h"
+#include "zip_reader.h"
 #include "config.h"
 #include "dib.h"
 #include <objbase.h>
@@ -110,10 +111,12 @@ static Z7Format g_formats[MAX_FORMATS];
 static int g_num_formats = 0;
 
 /* -------------------------------------------------------------------------
- * 1-entry extracted cover cache (eliminates GetPictureInfo -> GetPreview re-read)
+ * Multi-entry LRU extracted cover cache (eliminates re-reads across files)
  * ------------------------------------------------------------------------- */
 
-#define COVER_CACHE_MAX_BYTES (16ULL * 1024ULL * 1024ULL)
+#define COVER_CACHE_SLOTS       16
+#define COVER_CACHE_MAX_BYTES   (16ULL * 1024ULL * 1024ULL)
+#define COVER_CACHE_TOTAL_BYTES (32ULL * 1024ULL * 1024ULL)
 
 typedef struct CoverCache {
     wchar_t  *path;
@@ -123,18 +126,48 @@ typedef struct CoverCache {
     uint8_t  *data;
     size_t    size;
     wchar_t  *hint_name;
+    uint64_t  stamp;
 } CoverCache;
 
 static CRITICAL_SECTION g_cache_cs;
 static int g_cache_cs_init = 0;
-static CoverCache g_cache;
+static CoverCache g_cache[COVER_CACHE_SLOTS];
+static size_t g_cache_total_bytes = 0;
+static uint64_t g_cache_clock = 0;
+
+static void cover_cache_free_slot_locked(int idx)
+{
+    g_cache_total_bytes -= g_cache[idx].size;
+    free(g_cache[idx].path);
+    free(g_cache[idx].data);
+    free(g_cache[idx].hint_name);
+    memset(&g_cache[idx], 0, sizeof(g_cache[idx]));
+}
 
 static void cover_cache_clear_locked(void)
 {
-    free(g_cache.path);
-    free(g_cache.data);
-    free(g_cache.hint_name);
-    memset(&g_cache, 0, sizeof(g_cache));
+    int i;
+    for (i = 0; i < COVER_CACHE_SLOTS; i++) {
+        free(g_cache[i].path);
+        free(g_cache[i].data);
+        free(g_cache[i].hint_name);
+    }
+    memset(g_cache, 0, sizeof(g_cache));
+    g_cache_total_bytes = 0;
+}
+
+static void cover_cache_evict_one_locked(void)
+{
+    int i, victim = -1;
+    uint64_t oldest = UINT64_MAX;
+    for (i = 0; i < COVER_CACHE_SLOTS; i++) {
+        if (g_cache[i].data && g_cache[i].stamp < oldest) {
+            oldest = g_cache[i].stamp;
+            victim = i;
+        }
+    }
+    if (victim >= 0)
+        cover_cache_free_slot_locked(victim);
 }
 
 static int get_file_stat(const wchar_t *path, uint64_t *out_size, FILETIME *out_mtime)
@@ -152,6 +185,7 @@ static int cover_cache_lookup(const IfCoverInput *in, uint8_t **out_buf, size_t 
     uint64_t fsize = 0;
     FILETIME mtime = {0, 0};
     int hit = 0;
+    int i;
 
     *out_hint = NULL;
     if (!in || in->is_memory || !in->path || !g_cache_cs_init)
@@ -160,20 +194,25 @@ static int cover_cache_lookup(const IfCoverInput *in, uint8_t **out_buf, size_t 
         return 0;
 
     EnterCriticalSection(&g_cache_cs);
-    if (g_cache.path && g_cache.data && g_cache.size > 0 &&
-        g_cache.offset == in->offset &&
-        g_cache.file_size == fsize &&
-        g_cache.mtime.dwLowDateTime == mtime.dwLowDateTime &&
-        g_cache.mtime.dwHighDateTime == mtime.dwHighDateTime &&
-        _wcsicmp(g_cache.path, in->path) == 0) {
-        uint8_t *copy = (uint8_t *)malloc(g_cache.size);
-        if (copy) {
-            memcpy(copy, g_cache.data, g_cache.size);
-            *out_buf = copy;
-            *out_size = g_cache.size;
-            if (g_cache.hint_name)
-                *out_hint = _wcsdup(g_cache.hint_name);
-            hit = 1;
+    for (i = 0; i < COVER_CACHE_SLOTS; i++) {
+        CoverCache *e = &g_cache[i];
+        if (e->path && e->data && e->size > 0 &&
+            e->offset == in->offset &&
+            e->file_size == fsize &&
+            e->mtime.dwLowDateTime == mtime.dwLowDateTime &&
+            e->mtime.dwHighDateTime == mtime.dwHighDateTime &&
+            _wcsicmp(e->path, in->path) == 0) {
+            uint8_t *copy = (uint8_t *)malloc(e->size);
+            if (copy) {
+                memcpy(copy, e->data, e->size);
+                *out_buf = copy;
+                *out_size = e->size;
+                if (e->hint_name)
+                    *out_hint = _wcsdup(e->hint_name);
+                e->stamp = ++g_cache_clock;
+                hit = 1;
+            }
+            break;
         }
     }
     LeaveCriticalSection(&g_cache_cs);
@@ -187,6 +226,7 @@ static void cover_cache_store(const IfCoverInput *in, const uint8_t *data, size_
     wchar_t *path_dup;
     uint8_t *data_dup;
     wchar_t *hint_dup;
+    int i, slot = -1;
 
     if (!in || in->is_memory || !in->path || !data || size == 0 ||
         size > COVER_CACHE_MAX_BYTES || !g_cache_cs_init)
@@ -206,14 +246,52 @@ static void cover_cache_store(const IfCoverInput *in, const uint8_t *data, size_
     memcpy(data_dup, data, size);
 
     EnterCriticalSection(&g_cache_cs);
-    cover_cache_clear_locked();
-    g_cache.path = path_dup;
-    g_cache.offset = in->offset;
-    g_cache.file_size = fsize;
-    g_cache.mtime = mtime;
-    g_cache.data = data_dup;
-    g_cache.size = size;
-    g_cache.hint_name = hint_dup;
+    for (i = 0; i < COVER_CACHE_SLOTS; i++) {
+        if (g_cache[i].path && g_cache[i].offset == in->offset &&
+            _wcsicmp(g_cache[i].path, in->path) == 0) {
+            cover_cache_free_slot_locked(i);
+            slot = i;
+            break;
+        }
+    }
+    while (g_cache_total_bytes + size > COVER_CACHE_TOTAL_BYTES) {
+        size_t before = g_cache_total_bytes;
+        cover_cache_evict_one_locked();
+        if (g_cache_total_bytes == before)
+            break;
+    }
+    if (slot < 0) {
+        for (i = 0; i < COVER_CACHE_SLOTS; i++) {
+            if (!g_cache[i].data) {
+                slot = i;
+                break;
+            }
+        }
+    }
+    if (slot < 0) {
+        cover_cache_evict_one_locked();
+        for (i = 0; i < COVER_CACHE_SLOTS; i++) {
+            if (!g_cache[i].data) {
+                slot = i;
+                break;
+            }
+        }
+    }
+    if (slot >= 0) {
+        g_cache[slot].path = path_dup;
+        g_cache[slot].offset = in->offset;
+        g_cache[slot].file_size = fsize;
+        g_cache[slot].mtime = mtime;
+        g_cache[slot].data = data_dup;
+        g_cache[slot].size = size;
+        g_cache[slot].hint_name = hint_dup;
+        g_cache[slot].stamp = ++g_cache_clock;
+        g_cache_total_bytes += size;
+    } else {
+        free(path_dup);
+        free(data_dup);
+        free(hint_dup);
+    }
     LeaveCriticalSection(&g_cache_cs);
 }
 
@@ -1530,8 +1608,36 @@ static int find_item_by_path(const ArcItem *items, size_t count, const wchar_t *
     return -1;
 }
 
+typedef int (*ArcExtractFn)(
+    void *ctx,
+    uint32_t index,
+    size_t max_bytes,
+    uint8_t **out_buf,
+    size_t *out_size);
+
+static int z7_extract_adapter(
+    void *ctx,
+    uint32_t index,
+    size_t max_bytes,
+    uint8_t **out_buf,
+    size_t *out_size)
+{
+    return extract_item_to_mem((Z7InArchive *)ctx, index, max_bytes, out_buf, out_size);
+}
+
+static int zip_extract_adapter(
+    void *ctx,
+    uint32_t index,
+    size_t max_bytes,
+    uint8_t **out_buf,
+    size_t *out_size)
+{
+    return ifcover_zip_extract((ZipArchive *)ctx, (size_t)index, max_bytes, out_buf, out_size);
+}
+
 static int find_xhtml_cover_image(
-    Z7InArchive *arc,
+    ArcExtractFn extract_fn,
+    void *extract_ctx,
     const ArcItem *items,
     size_t count,
     const wchar_t *xhtml_path,
@@ -1544,7 +1650,7 @@ static int find_xhtml_cover_image(
     char href[512];
     wchar_t resolved[1024];
 
-    if (!extract_item_to_mem(arc, xhtml_index, 1024 * 1024, &buf, &sz))
+    if (!extract_fn(extract_ctx, xhtml_index, 1024 * 1024, &buf, &sz))
         return 0;
 
     /* Look for <img src="..."> or <image href="..." / xlink:href="..."> */
@@ -1582,7 +1688,8 @@ static int find_xhtml_cover_image(
 }
 
 static int find_epub_cover_index(
-    Z7InArchive *arc,
+    ArcExtractFn extract_fn,
+    void *extract_ctx,
     const ArcItem *items,
     size_t count,
     uint32_t *out_index)
@@ -1593,7 +1700,7 @@ static int find_epub_cover_index(
     size_t sz = 0;
 
     if (container_idx >= 0) {
-        if (extract_item_to_mem(arc, items[container_idx].index, 1024 * 1024, &buf, &sz)) {
+        if (extract_fn(extract_ctx, items[container_idx].index, 1024 * 1024, &buf, &sz)) {
             const char *cur = (const char *)buf;
             const char *end = (const char *)buf + sz;
             const char *tag_s, *tag_e;
@@ -1623,7 +1730,7 @@ static int find_epub_cover_index(
         }
     }
 
-    if (opf_idx >= 0 && extract_item_to_mem(arc, items[opf_idx].index, 4 * 1024 * 1024, &buf, &sz)) {
+    if (opf_idx >= 0 && extract_fn(extract_ctx, items[opf_idx].index, 4 * 1024 * 1024, &buf, &sz)) {
         const wchar_t *opf_path = items[opf_idx].path;
         const char *cur, *end, *tag_s, *tag_e;
         char cover_meta_id[256] = "";
@@ -1742,7 +1849,7 @@ static int find_epub_cover_index(
 
         if (xhtml_candidate_idx >= 0) {
             if (find_xhtml_cover_image(
-                    arc, items, count,
+                    extract_fn, extract_ctx, items, count,
                     items[xhtml_candidate_idx].path,
                     items[xhtml_candidate_idx].index,
                     out_index)) {
@@ -2002,6 +2109,214 @@ static int try_unrar_fast_first_image(
 }
 
 /* -------------------------------------------------------------------------
+ * Shared candidate selection & decoding (used by native ZIP and 7z.dll)
+ * ------------------------------------------------------------------------- */
+
+static int select_and_decode_cover(
+    const IfCoverInput *in,
+    const IfCoverConfig *cfg,
+    int want_info_only,
+    int max_size,
+    int is_epub,
+    ArcExtractFn extract_fn,
+    void *extract_ctx,
+    const ArcItem *all_items,
+    size_t all_count,
+    ArcItem *img_items,
+    size_t img_count,
+    PictureInfo *lpInfo,
+    HLOCAL *pHBInfo,
+    HLOCAL *pHBm,
+    int *out_any_extract_failed)
+{
+    uint32_t candidates[6];
+    const wchar_t *cand_paths[6];
+    int num_candidates = 0;
+    int ret = SPI_NOT_SUPPORT;
+    int c;
+
+    if (out_any_extract_failed)
+        *out_any_extract_failed = 0;
+
+    if (img_count == 0)
+        return SPI_NOT_SUPPORT;
+
+    if (cfg->sort_order == IFCOVER_SORT_NATURAL)
+        qsort(img_items, img_count, sizeof(ArcItem), cmp_arc_item_natural);
+    else if (cfg->sort_order == IFCOVER_SORT_NAME)
+        qsort(img_items, img_count, sizeof(ArcItem), cmp_arc_item_name);
+    /* IFCOVER_SORT_ARCHIVE keeps archive storage order */
+
+    memset(cand_paths, 0, sizeof(cand_paths));
+
+    if (is_epub) {
+        uint32_t epub_idx = 0;
+        if (find_epub_cover_index(extract_fn, extract_ctx, all_items, all_count, &epub_idx)) {
+            size_t a;
+            candidates[num_candidates] = epub_idx;
+            for (a = 0; a < all_count; a++) {
+                if (all_items[a].index == epub_idx) {
+                    cand_paths[num_candidates] = all_items[a].path;
+                    break;
+                }
+            }
+            num_candidates++;
+        }
+    }
+
+    if (is_epub || cfg->prefer_cover_name) {
+        size_t k;
+        for (k = 0; k < img_count && num_candidates < 3; k++) {
+            if (has_cover_word_in_basename(img_items[k].path)) {
+                int dup = 0;
+                for (c = 0; c < num_candidates; c++)
+                    if (candidates[c] == img_items[k].index) dup = 1;
+                if (!dup) {
+                    candidates[num_candidates] = img_items[k].index;
+                    cand_paths[num_candidates] = img_items[k].path;
+                    num_candidates++;
+                }
+            }
+        }
+    }
+
+    {
+        size_t k;
+        for (k = 0; k < img_count && num_candidates < 5; k++) {
+            int dup = 0;
+            for (c = 0; c < num_candidates; c++)
+                if (candidates[c] == img_items[k].index) dup = 1;
+            if (!dup) {
+                candidates[num_candidates] = img_items[k].index;
+                cand_paths[num_candidates] = img_items[k].path;
+                num_candidates++;
+            }
+        }
+    }
+
+    for (c = 0; c < num_candidates; c++) {
+        uint8_t *img_buf = NULL;
+        size_t img_size = 0;
+        if (!extract_fn(extract_ctx, candidates[c], 64ULL * 1024ULL * 1024ULL, &img_buf, &img_size)) {
+            if (out_any_extract_failed)
+                *out_any_extract_failed = 1;
+            continue;
+        }
+
+        if (want_info_only)
+            ret = ifcover_decode_image_info(img_buf, img_size, cand_paths[c], lpInfo);
+        else
+            ret = ifcover_decode_image_dib(img_buf, img_size, max_size, cand_paths[c], pHBInfo, pHBm);
+
+        if (ret == SPI_ALL_RIGHT)
+            cover_cache_store(in, img_buf, img_size, cand_paths[c]);
+
+        free(img_buf);
+        if (ret == SPI_ALL_RIGHT)
+            break;
+    }
+
+    return ret;
+}
+
+/* Native ZIP fast path (bypasses 7z.dll for Store/Deflate ZIP, CBZ, EPUB, Office).
+ * Returns -999 to signal fallback to 7z.dll. */
+static int try_native_zip_archive(
+    const IfCoverInput *in,
+    const IfCoverConfig *cfg,
+    int want_info_only,
+    int max_size,
+    PictureInfo *lpInfo,
+    HLOCAL *pHBInfo,
+    HLOCAL *pHBm)
+{
+    ZipArchive *z = NULL;
+    size_t num_entries, i;
+    ArcItem *all_items = NULL;
+    size_t all_count = 0;
+    ArcItem *img_items = NULL;
+    size_t img_count = 0;
+    int is_epub = 0;
+    int is_office = 0;
+    int any_extract_failed = 0;
+    int ret = -999;
+
+    z = ifcover_zip_open(in);
+    if (!z)
+        return -999;
+
+    num_entries = ifcover_zip_num_entries(z);
+    if (num_entries == 0) {
+        ifcover_zip_close(z);
+        return -999;
+    }
+
+    all_items = (ArcItem *)calloc(num_entries, sizeof(ArcItem));
+    img_items = (ArcItem *)calloc(num_entries, sizeof(ArcItem));
+    if (!all_items || !img_items) {
+        free(all_items);
+        free(img_items);
+        ifcover_zip_close(z);
+        return SPI_NO_MEMORY;
+    }
+
+    if (!in->is_memory && in->path) {
+        const wchar_t *ext = get_ext_w(in->path);
+        if (ext && _wcsicmp(ext, L"epub") == 0)
+            is_epub = 1;
+        else if (is_office_ext_w(in->path))
+            is_office = 1;
+    }
+
+    for (i = 0; i < num_entries; i++) {
+        const ZipEntry *e = ifcover_zip_get_entry(z, i);
+        int junk, img;
+        if (!e || e->is_dir || e->is_encrypted || !e->path || !e->path[0])
+            continue;
+
+        if (!is_epub && !is_office && paths_equal_norm(e->path, L"META-INF/container.xml"))
+            is_epub = 1;
+
+        junk = is_junk_archive_path(e->path);
+        img = is_office ? (!junk && is_office_thumb_path_w(e->path))
+                        : (!junk && is_image_ext_w(e->path));
+
+        all_items[all_count].index = (uint32_t)i;
+        all_items[all_count].path = e->path; /* Borrowed from ZipArchive */
+        all_items[all_count].size = e->uncomp_size;
+        all_items[all_count].is_image = img;
+        all_count++;
+
+        if (img) {
+            img_items[img_count].index = (uint32_t)i;
+            img_items[img_count].path = e->path; /* Borrowed from ZipArchive */
+            img_items[img_count].size = e->uncomp_size;
+            img_items[img_count].is_image = 1;
+            img_count++;
+        }
+    }
+
+    if (img_count == 0) {
+        ret = SPI_NOT_SUPPORT;
+    } else {
+        ret = select_and_decode_cover(
+            in, cfg, want_info_only, max_size, is_epub,
+            zip_extract_adapter, z,
+            all_items, all_count, img_items, img_count,
+            lpInfo, pHBInfo, pHBm, &any_extract_failed);
+        if (ret != SPI_ALL_RIGHT && any_extract_failed) {
+            /* May be an unsupported ZIP compression method (e.g. Deflate64/LZMA) -> fall back to 7z.dll */
+            ret = -999;
+        }
+    }
+
+    free(all_items);
+    free(img_items);
+    ifcover_zip_close(z);
+    return ret;
+}
+
+/* -------------------------------------------------------------------------
  * Shared archive processing (info or render)
  * ------------------------------------------------------------------------- */
 
@@ -2023,8 +2338,7 @@ static int process_archive(
     size_t img_count = 0;
     int is_epub = 0;
     int is_office = 0;
-    uint32_t candidates[6];
-    int num_candidates = 0;
+    int fast_first_scan = 0;
     int ret = SPI_NOT_SUPPORT;
     int max_size = 0;
 
@@ -2032,7 +2346,7 @@ static int process_archive(
     if (!want_info_only && is_preview)
         max_size = cfg.max_preview_size;
 
-    /* 1. Check 1-entry cache first (avoids duplicate extraction on Info -> Preview/Picture) */
+    /* 1. Check LRU cover cache first */
     {
         uint8_t *cached_buf = NULL;
         size_t cached_size = 0;
@@ -2049,7 +2363,14 @@ static int process_archive(
         }
     }
 
-    /* 2. Fast path for RAR/CBR via UnRAR64.dll / UnRAR.dll */
+    /* 2. Fast path for ZIP / CBZ / EPUB / Office via built-in ZIP reader (no 7z.dll) */
+    {
+        int zret = try_native_zip_archive(in, &cfg, want_info_only, max_size, lpInfo, pHBInfo, pHBm);
+        if (zret != -999)
+            return zret;
+    }
+
+    /* 3. Fast path for RAR/CBR via UnRAR64.dll / UnRAR.dll */
     if (cfg.rar_fast_first_image) {
         int rret = try_unrar_fast_first_image(in, want_info_only, max_size, lpInfo, pHBInfo, pHBm);
         if (rret != -999)
@@ -2091,6 +2412,10 @@ static int process_archive(
             is_office = 1;
     }
 
+    fast_first_scan = (!is_epub && !is_office &&
+                       !cfg.prefer_cover_name &&
+                       cfg.sort_order == IFCOVER_SORT_ARCHIVE);
+
     for (i = 0; i < num_items; i++) {
         PROPVARIANT pv;
         int is_dir = 0;
@@ -2130,8 +2455,10 @@ static int process_archive(
         PropVariantClear(&pv);
         if (!path_copy) continue;
 
-        if (!is_epub && !is_office && paths_equal_norm(path_copy, L"META-INF/container.xml"))
+        if (!is_epub && !is_office && paths_equal_norm(path_copy, L"META-INF/container.xml")) {
             is_epub = 1;
+            fast_first_scan = 0;
+        }
 
         {
             int junk = is_junk_archive_path(path_copy);
@@ -2150,6 +2477,8 @@ static int process_archive(
                 img_items[img_count].size = fsize;
                 img_items[img_count].is_image = 1;
                 img_count++;
+                if (fast_first_scan && img_count >= 1)
+                    break;
             }
         }
     }
@@ -2159,85 +2488,11 @@ static int process_archive(
         goto cleanup;
     }
 
-    if (cfg.sort_order == IFCOVER_SORT_NATURAL)
-        qsort(img_items, img_count, sizeof(ArcItem), cmp_arc_item_natural);
-    else if (cfg.sort_order == IFCOVER_SORT_NAME)
-        qsort(img_items, img_count, sizeof(ArcItem), cmp_arc_item_name);
-    /* IFCOVER_SORT_ARCHIVE keeps archive storage order */
-
-    /* Build candidate list (EPUB metadata -> cover-named images -> sorted images) */
-    {
-        const wchar_t *cand_paths[6];
-        memset(cand_paths, 0, sizeof(cand_paths));
-
-        if (is_epub) {
-            uint32_t epub_idx = 0;
-            if (find_epub_cover_index(arc, all_items, all_count, &epub_idx)) {
-                size_t a;
-                candidates[num_candidates] = epub_idx;
-                for (a = 0; a < all_count; a++) {
-                    if (all_items[a].index == epub_idx) {
-                        cand_paths[num_candidates] = all_items[a].path;
-                        break;
-                    }
-                }
-                num_candidates++;
-            }
-        }
-
-        if (is_epub || cfg.prefer_cover_name) {
-            size_t k;
-            for (k = 0; k < img_count && num_candidates < 3; k++) {
-                if (has_cover_word_in_basename(img_items[k].path)) {
-                    int dup = 0, c;
-                    for (c = 0; c < num_candidates; c++)
-                        if (candidates[c] == img_items[k].index) dup = 1;
-                    if (!dup) {
-                        candidates[num_candidates] = img_items[k].index;
-                        cand_paths[num_candidates] = img_items[k].path;
-                        num_candidates++;
-                    }
-                }
-            }
-        }
-
-        {
-            size_t k;
-            for (k = 0; k < img_count && num_candidates < 5; k++) {
-                int dup = 0, c;
-                for (c = 0; c < num_candidates; c++)
-                    if (candidates[c] == img_items[k].index) dup = 1;
-                if (!dup) {
-                    candidates[num_candidates] = img_items[k].index;
-                    cand_paths[num_candidates] = img_items[k].path;
-                    num_candidates++;
-                }
-            }
-        }
-
-        /* Try extracting & decoding candidates in priority order */
-        {
-            int c;
-            for (c = 0; c < num_candidates; c++) {
-                uint8_t *img_buf = NULL;
-                size_t img_size = 0;
-                if (!extract_item_to_mem(arc, candidates[c], 64ULL * 1024ULL * 1024ULL, &img_buf, &img_size))
-                    continue;
-
-                if (want_info_only)
-                    ret = ifcover_decode_image_info(img_buf, img_size, cand_paths[c], lpInfo);
-                else
-                    ret = ifcover_decode_image_dib(img_buf, img_size, max_size, cand_paths[c], pHBInfo, pHBm);
-
-                if (ret == SPI_ALL_RIGHT)
-                    cover_cache_store(in, img_buf, img_size, cand_paths[c]);
-
-                free(img_buf);
-                if (ret == SPI_ALL_RIGHT)
-                    break;
-            }
-        }
-    }
+    ret = select_and_decode_cover(
+        in, &cfg, want_info_only, max_size, is_epub,
+        z7_extract_adapter, arc,
+        all_items, all_count, img_items, img_count,
+        lpInfo, pHBInfo, pHBm, NULL);
 
 cleanup:
     if (all_items) {

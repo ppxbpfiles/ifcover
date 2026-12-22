@@ -35,7 +35,8 @@ typedef struct IfCoverConfig {
     int     im_timeout_ms;        /* Process timeout in ms (default 10000) */
     wchar_t im_exe[MAX_PATH];     /* Executable name or path (default magick.exe) */
     wchar_t im_args[512];         /* Argument template */
-    wchar_t susie_exclude[512];   /* Semicolon-separated sibling plugin names to exclude */
+    wchar_t susie_exclude[512];     /* Semicolon-separated sibling plugin names to exclude */
+    wchar_t preview_only_exts[512]; /* Semicolon-separated extensions (or *) to handle in GetPreview only */
 } IfCoverConfig;
 
 void ifcover_set_module(HMODULE hModule);
@@ -50,5 +51,8 @@ HMODULE ifcover_load_companion_dll(const wchar_t *dll_name);
 /* Reads/writes optional ifcover.ini next to the plugin */
 void ifcover_get_config(IfCoverConfig *cfg);
 int  ifcover_save_config(const IfCoverConfig *cfg);
+
+/* Returns 1 if ext (without dot, or NULL) is configured as preview-only */
+int  ifcover_is_preview_only_ext(const IfCoverConfig *cfg, const wchar_t *ext);
 
 #endif /* IFCOVER_CONFIG_H */

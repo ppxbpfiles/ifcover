@@ -55,6 +55,258 @@ static CRITICAL_SECTION g_pdf_cs;
 static int g_pdf_cs_init = 0;
 static PdfiumApi g_pdf;
 
+/* -------------------------------------------------------------------------
+ * PDF metadata & preview LRU caches (no open file handles retained)
+ * ------------------------------------------------------------------------- */
+
+#define PDF_INFO_CACHE_SLOTS    32
+#define PDF_PREVIEW_CACHE_SLOTS 16
+#define PDF_PREVIEW_CACHE_MAX_BYTES (16ULL * 1024ULL * 1024ULL)
+
+typedef struct PdfInfoCacheEntry {
+    wchar_t  *path;
+    LONG_PTR  offset;
+    uint64_t  file_size;
+    FILETIME  mtime;
+    double    page_w;
+    double    page_h;
+    uint64_t  stamp;
+} PdfInfoCacheEntry;
+
+typedef struct PdfPreviewCacheEntry {
+    wchar_t  *path;
+    LONG_PTR  offset;
+    uint64_t  file_size;
+    FILETIME  mtime;
+    int       w;
+    int       h;
+    int       stride;
+    uint8_t  *bgr;
+    size_t    bgr_size;
+    uint64_t  stamp;
+} PdfPreviewCacheEntry;
+
+static PdfInfoCacheEntry    g_pdf_info_cache[PDF_INFO_CACHE_SLOTS];
+static PdfPreviewCacheEntry g_pdf_prev_cache[PDF_PREVIEW_CACHE_SLOTS];
+static size_t               g_pdf_prev_bytes = 0;
+static uint64_t             g_pdf_cache_clock = 0;
+
+static int pdf_get_file_stat(const wchar_t *path, uint64_t *out_size, FILETIME *out_mtime)
+{
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!path || !GetFileAttributesExW(path, GetFileExInfoStandard, &fad))
+        return 0;
+    *out_size = ((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow;
+    *out_mtime = fad.ftLastWriteTime;
+    return 1;
+}
+
+static void pdf_info_cache_clear_locked(void)
+{
+    int i;
+    for (i = 0; i < PDF_INFO_CACHE_SLOTS; i++) {
+        free(g_pdf_info_cache[i].path);
+    }
+    memset(g_pdf_info_cache, 0, sizeof(g_pdf_info_cache));
+}
+
+static void pdf_prev_cache_clear_locked(void)
+{
+    int i;
+    for (i = 0; i < PDF_PREVIEW_CACHE_SLOTS; i++) {
+        free(g_pdf_prev_cache[i].path);
+        free(g_pdf_prev_cache[i].bgr);
+    }
+    memset(g_pdf_prev_cache, 0, sizeof(g_pdf_prev_cache));
+    g_pdf_prev_bytes = 0;
+}
+
+static int pdf_info_cache_lookup_locked(
+    const IfCoverInput *in,
+    uint64_t fsize,
+    FILETIME mtime,
+    double *out_pw,
+    double *out_ph)
+{
+    int i;
+    for (i = 0; i < PDF_INFO_CACHE_SLOTS; i++) {
+        PdfInfoCacheEntry *e = &g_pdf_info_cache[i];
+        if (e->path && e->offset == in->offset &&
+            e->file_size == fsize &&
+            e->mtime.dwLowDateTime == mtime.dwLowDateTime &&
+            e->mtime.dwHighDateTime == mtime.dwHighDateTime &&
+            _wcsicmp(e->path, in->path) == 0) {
+            e->stamp = ++g_pdf_cache_clock;
+            *out_pw = e->page_w;
+            *out_ph = e->page_h;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void pdf_info_cache_store_locked(
+    const IfCoverInput *in,
+    uint64_t fsize,
+    FILETIME mtime,
+    double pw,
+    double ph)
+{
+    int i, victim = 0;
+    uint64_t oldest = UINT64_MAX;
+    wchar_t *pdup;
+
+    for (i = 0; i < PDF_INFO_CACHE_SLOTS; i++) {
+        PdfInfoCacheEntry *e = &g_pdf_info_cache[i];
+        if (e->path && e->offset == in->offset && _wcsicmp(e->path, in->path) == 0) {
+            e->file_size = fsize;
+            e->mtime = mtime;
+            e->page_w = pw;
+            e->page_h = ph;
+            e->stamp = ++g_pdf_cache_clock;
+            return;
+        }
+        if (!e->path) {
+            victim = i;
+            break;
+        }
+        if (e->stamp < oldest) {
+            oldest = e->stamp;
+            victim = i;
+        }
+    }
+
+    pdup = _wcsdup(in->path);
+    if (!pdup)
+        return;
+    free(g_pdf_info_cache[victim].path);
+    g_pdf_info_cache[victim].path = pdup;
+    g_pdf_info_cache[victim].offset = in->offset;
+    g_pdf_info_cache[victim].file_size = fsize;
+    g_pdf_info_cache[victim].mtime = mtime;
+    g_pdf_info_cache[victim].page_w = pw;
+    g_pdf_info_cache[victim].page_h = ph;
+    g_pdf_info_cache[victim].stamp = ++g_pdf_cache_clock;
+}
+
+static int pdf_prev_cache_lookup_locked(
+    const IfCoverInput *in,
+    uint64_t fsize,
+    FILETIME mtime,
+    int target_w,
+    int target_h,
+    HLOCAL *pHBInfo,
+    HLOCAL *pHBm)
+{
+    int i;
+    for (i = 0; i < PDF_PREVIEW_CACHE_SLOTS; i++) {
+        PdfPreviewCacheEntry *e = &g_pdf_prev_cache[i];
+        if (e->path && e->bgr &&
+            e->offset == in->offset &&
+            e->file_size == fsize &&
+            e->mtime.dwLowDateTime == mtime.dwLowDateTime &&
+            e->mtime.dwHighDateTime == mtime.dwHighDateTime &&
+            e->w == target_w && e->h == target_h &&
+            _wcsicmp(e->path, in->path) == 0) {
+            e->stamp = ++g_pdf_cache_clock;
+            return (ifcover_dib_from_bgr24_topdown(e->bgr, e->w, e->h, e->stride, pHBInfo, pHBm) == SPI_ALL_RIGHT);
+        }
+    }
+    return 0;
+}
+
+static void pdf_prev_cache_evict_one_locked(void)
+{
+    int i, victim = -1;
+    uint64_t oldest = UINT64_MAX;
+    for (i = 0; i < PDF_PREVIEW_CACHE_SLOTS; i++) {
+        if (g_pdf_prev_cache[i].bgr && g_pdf_prev_cache[i].stamp < oldest) {
+            oldest = g_pdf_prev_cache[i].stamp;
+            victim = i;
+        }
+    }
+    if (victim >= 0) {
+        g_pdf_prev_bytes -= g_pdf_prev_cache[victim].bgr_size;
+        free(g_pdf_prev_cache[victim].path);
+        free(g_pdf_prev_cache[victim].bgr);
+        memset(&g_pdf_prev_cache[victim], 0, sizeof(g_pdf_prev_cache[victim]));
+    }
+}
+
+static void pdf_prev_cache_store_locked(
+    const IfCoverInput *in,
+    uint64_t fsize,
+    FILETIME mtime,
+    int w,
+    int h,
+    int stride,
+    const uint8_t *bgr,
+    size_t bgr_size)
+{
+    int i, slot = -1;
+    wchar_t *pdup;
+    uint8_t *bdup;
+
+    if (bgr_size == 0 || bgr_size > PDF_PREVIEW_CACHE_MAX_BYTES / 2)
+        return;
+
+    for (i = 0; i < PDF_PREVIEW_CACHE_SLOTS; i++) {
+        PdfPreviewCacheEntry *e = &g_pdf_prev_cache[i];
+        if (e->path && e->offset == in->offset && _wcsicmp(e->path, in->path) == 0) {
+            g_pdf_prev_bytes -= e->bgr_size;
+            free(e->path);
+            free(e->bgr);
+            memset(e, 0, sizeof(*e));
+            slot = i;
+            break;
+        }
+    }
+
+    while (g_pdf_prev_bytes + bgr_size > PDF_PREVIEW_CACHE_MAX_BYTES)
+        pdf_prev_cache_evict_one_locked();
+
+    if (slot < 0) {
+        for (i = 0; i < PDF_PREVIEW_CACHE_SLOTS; i++) {
+            if (!g_pdf_prev_cache[i].bgr) {
+                slot = i;
+                break;
+            }
+        }
+    }
+    if (slot < 0) {
+        pdf_prev_cache_evict_one_locked();
+        for (i = 0; i < PDF_PREVIEW_CACHE_SLOTS; i++) {
+            if (!g_pdf_prev_cache[i].bgr) {
+                slot = i;
+                break;
+            }
+        }
+    }
+    if (slot < 0)
+        return;
+
+    pdup = _wcsdup(in->path);
+    bdup = (uint8_t *)malloc(bgr_size);
+    if (!pdup || !bdup) {
+        free(pdup);
+        free(bdup);
+        return;
+    }
+    memcpy(bdup, bgr, bgr_size);
+
+    g_pdf_prev_cache[slot].path = pdup;
+    g_pdf_prev_cache[slot].offset = in->offset;
+    g_pdf_prev_cache[slot].file_size = fsize;
+    g_pdf_prev_cache[slot].mtime = mtime;
+    g_pdf_prev_cache[slot].w = w;
+    g_pdf_prev_cache[slot].h = h;
+    g_pdf_prev_cache[slot].stride = stride;
+    g_pdf_prev_cache[slot].bgr = bdup;
+    g_pdf_prev_cache[slot].bgr_size = bgr_size;
+    g_pdf_prev_cache[slot].stamp = ++g_pdf_cache_clock;
+    g_pdf_prev_bytes += bgr_size;
+}
+
 void ifcover_pdf_init(void)
 {
     if (!g_pdf_cs_init) {
@@ -66,6 +318,10 @@ void ifcover_pdf_init(void)
 void ifcover_pdf_shutdown(void)
 {
     if (g_pdf_cs_init) {
+        EnterCriticalSection(&g_pdf_cs);
+        pdf_info_cache_clear_locked();
+        pdf_prev_cache_clear_locked();
+        LeaveCriticalSection(&g_pdf_cs);
         DeleteCriticalSection(&g_pdf_cs);
         g_pdf_cs_init = 0;
     }
@@ -258,14 +514,33 @@ int ifcover_pdf_get_info(const IfCoverInput *in, PictureInfo *lpInfo)
     FPDF_FILEACCESS access;
     FPDF_DOCUMENT doc = NULL;
     FPDF_PAGE page = NULL;
+    uint64_t fsize = 0;
+    FILETIME mtime = {0, 0};
+    int has_stat = 0;
     int ret = SPI_NOT_SUPPORT;
 
     if (!in || !lpInfo)
         return SPI_OTHER_ERROR;
 
     ifcover_get_config(&cfg);
+    if (!in->is_memory && in->path)
+        has_stat = pdf_get_file_stat(in->path, &fsize, &mtime);
 
     EnterCriticalSection(&g_pdf_cs);
+    if (has_stat) {
+        double pw = 0.0, ph = 0.0;
+        if (pdf_info_cache_lookup_locked(in, fsize, mtime, &pw, &ph)) {
+            int w, h;
+            calc_pdf_render_size(pw, ph, 0, &cfg, &w, &h);
+            memset(lpInfo, 0, sizeof(*lpInfo));
+            lpInfo->width = w;
+            lpInfo->height = h;
+            lpInfo->colorDepth = 24;
+            LeaveCriticalSection(&g_pdf_cs);
+            return SPI_ALL_RIGHT;
+        }
+    }
+
     if (!pdfium_ensure_loaded()) {
         LeaveCriticalSection(&g_pdf_cs);
         return SPI_NOT_SUPPORT;
@@ -280,6 +555,8 @@ int ifcover_pdf_get_info(const IfCoverInput *in, PictureInfo *lpInfo)
                 double ph = g_pdf.GetPageHeight(page);
                 if (pw > 0.0 && ph > 0.0) {
                     int w, h;
+                    if (has_stat)
+                        pdf_info_cache_store_locked(in, fsize, mtime, pw, ph);
                     calc_pdf_render_size(pw, ph, 0, &cfg, &w, &h);
                     memset(lpInfo, 0, sizeof(*lpInfo));
                     lpInfo->width = w;
@@ -318,14 +595,31 @@ int ifcover_pdf_render(
     FPDF_PAGE page = NULL;
     FPDF_BITMAP bitmap = NULL;
     uint8_t *buf = NULL;
+    uint64_t fsize = 0;
+    FILETIME mtime = {0, 0};
+    int has_stat = 0;
     int ret = SPI_NOT_SUPPORT;
 
     if (!in || !pHBInfo || !pHBm)
         return SPI_OTHER_ERROR;
 
     ifcover_get_config(&cfg);
+    if (!in->is_memory && in->path)
+        has_stat = pdf_get_file_stat(in->path, &fsize, &mtime);
 
     EnterCriticalSection(&g_pdf_cs);
+    if (is_preview && has_stat) {
+        double pw = 0.0, ph = 0.0;
+        if (pdf_info_cache_lookup_locked(in, fsize, mtime, &pw, &ph)) {
+            int tw, th;
+            calc_pdf_render_size(pw, ph, 1, &cfg, &tw, &th);
+            if (pdf_prev_cache_lookup_locked(in, fsize, mtime, tw, th, pHBInfo, pHBm)) {
+                LeaveCriticalSection(&g_pdf_cs);
+                return SPI_ALL_RIGHT;
+            }
+        }
+    }
+
     if (!pdfium_ensure_loaded()) {
         LeaveCriticalSection(&g_pdf_cs);
         return SPI_NOT_SUPPORT;
@@ -341,6 +635,9 @@ int ifcover_pdf_render(
                 if (pw > 0.0 && ph > 0.0) {
                     int w, h;
                     int stride;
+                    int render_flags = is_preview ? 0 : FPDF_ANNOT;
+                    if (has_stat)
+                        pdf_info_cache_store_locked(in, fsize, mtime, pw, ph);
                     calc_pdf_render_size(pw, ph, is_preview, &cfg, &w, &h);
                     stride = (w * 3 + 3) & ~3;
                     buf = (uint8_t *)malloc((size_t)stride * (size_t)h);
@@ -348,8 +645,13 @@ int ifcover_pdf_render(
                         bitmap = g_pdf.Bitmap_CreateEx(w, h, FPDFBitmap_BGR, buf, stride);
                         if (bitmap) {
                             g_pdf.Bitmap_FillRect(bitmap, 0, 0, w, h, 0xFFFFFFFFUL);
-                            g_pdf.RenderPageBitmap(bitmap, page, 0, 0, w, h, 0, FPDF_ANNOT);
+                            g_pdf.RenderPageBitmap(bitmap, page, 0, 0, w, h, 0, render_flags);
                             g_pdf.Bitmap_Destroy(bitmap);
+                            if (is_preview && has_stat) {
+                                pdf_prev_cache_store_locked(
+                                    in, fsize, mtime, w, h, stride,
+                                    buf, (size_t)stride * (size_t)h);
+                            }
                             ret = ifcover_dib_from_bgr24_topdown(buf, w, h, stride, pHBInfo, pHBm);
                         } else {
                             ret = SPI_NO_MEMORY;

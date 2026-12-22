@@ -15,7 +15,8 @@ enum {
     IDC_COMBO_FALLBACK = 1008,
     IDC_EDIT_SUSIE_EX  = 1009,
     IDC_EDIT_IM_EXE    = 1010,
-    IDC_EDIT_IM_ARGS   = 1011
+    IDC_EDIT_IM_ARGS   = 1011,
+    IDC_EDIT_PREV_ONLY = 1012
 };
 
 /* Unified UI dropdown indices for "標準で開けない画像の処理" */
@@ -161,6 +162,7 @@ static INT_PTR CALLBACK config_dlg_proc(HWND hDlg, UINT msg, WPARAM wParam, LPAR
         SetDlgItemTextW(hDlg, IDC_EDIT_SUSIE_EX, cfg.susie_exclude);
         SetDlgItemTextW(hDlg, IDC_EDIT_IM_EXE,   cfg.im_exe);
         SetDlgItemTextW(hDlg, IDC_EDIT_IM_ARGS,  cfg.im_args);
+        SetDlgItemTextW(hDlg, IDC_EDIT_PREV_ONLY, cfg.preview_only_exts);
         update_im_fields_enabled(hDlg);
         return TRUE;
     }
@@ -234,6 +236,7 @@ static INT_PTR CALLBACK config_dlg_proc(HWND hDlg, UINT msg, WPARAM wParam, LPAR
             GetDlgItemTextW(hDlg, IDC_EDIT_SUSIE_EX, cfg.susie_exclude, 512);
             GetDlgItemTextW(hDlg, IDC_EDIT_IM_EXE,   cfg.im_exe,        MAX_PATH);
             GetDlgItemTextW(hDlg, IDC_EDIT_IM_ARGS,  cfg.im_args,       512);
+            GetDlgItemTextW(hDlg, IDC_EDIT_PREV_ONLY, cfg.preview_only_exts, 512);
 
             ifcover_save_config(&cfg);
             EndDialog(hDlg, IDOK);
@@ -256,8 +259,8 @@ static int show_settings_dialog(HWND parent)
     memset(&b, 0, sizeof(b));
     memset(&dt, 0, sizeof(dt));
     dt.style = DS_MODALFRAME | DS_CENTER | DS_SETFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU;
-    dt.cdit = 21;
-    dt.x = 0; dt.y = 0; dt.cx = 276; dt.cy = 264;
+    dt.cdit = 23;
+    dt.x = 0; dt.y = 0; dt.cx = 276; dt.cy = 294;
 
     db_write(&b, &dt, sizeof(dt));
     db_word(&b, 0);
@@ -325,9 +328,15 @@ static int show_settings_dialog(HWND parent)
     db_add_item(&b, WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 10, 224, 254, 13,
         IDC_EDIT_IM_ARGS, 0x0081, L"");
 
-    /* 20-21: Buttons */
-    db_add_item(&b, BS_DEFPUSHBUTTON | WS_TABSTOP, 154, 243, 52, 15, IDOK, 0x0080, L"OK");
-    db_add_item(&b, BS_PUSHBUTTON | WS_TABSTOP, 212, 243, 52, 15, IDCANCEL, 0x0080, L"\u30AD\u30E3\u30F3\u30BB\u30EB");
+    /* 20-21: PreviewOnlyExts */
+    db_add_item(&b, SS_LEFT, 10, 242, 254, 10, 0xFFFF, 0x0082,
+        L"\u30B5\u30E0\u30CD\u30A4\u30EB\u306E\u307F\u8868\u793A\u3059\u308B\u62E1\u5F35\u5B50 (; \u533A\u5207\u308A\u3001* \u3067\u5168\u5F62\u5F0F):");
+    db_add_item(&b, WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 10, 253, 254, 13,
+        IDC_EDIT_PREV_ONLY, 0x0081, L"");
+
+    /* 22-23: Buttons */
+    db_add_item(&b, BS_DEFPUSHBUTTON | WS_TABSTOP, 154, 273, 52, 15, IDOK, 0x0080, L"OK");
+    db_add_item(&b, BS_PUSHBUTTON | WS_TABSTOP, 212, 273, 52, 15, IDCANCEL, 0x0080, L"\u30AD\u30E3\u30F3\u30BB\u30EB");
 
     res = DialogBoxIndirectParamW(
         ifcover_get_module(),
@@ -345,9 +354,9 @@ int WINAPI ifcover_configuration_dlg(HWND parent, int fnc)
     if (fnc == 0) {
         MessageBoxW(
             parent,
-            L"PDF, Archive, RAW & Audio Cover Plug-in (ifcover) v1.20\n\n"
-            L"\u5BFE\u5FDC\u5F62\u5F0F: PDF / EPUB / AZW3 / MOBI / AZW / PRC / FB2 /\n"
-            L"DWG / DXF / DOCX / XLSX / PPTX / ODT / ODS / ODP /\n"
+            L"PDF, Archive, RAW & Media Cover Plug-in (ifcover) v1.30\n\n"
+            L"\u5BFE\u5FDC\u5F62\u5F0F: PDF / AI / EPUB / AZW3 / MOBI / AZW / PRC / FB2 /\n"
+            L"DWG / DXF / PSD / PSB / BLEND / DOCX / XLSX / PPTX / ODT / ODS / ODP /\n"
             L"ZIP / CBZ / RAR / CBR / 7Z / CB7 / CBT / TAR / LZH / LHA /\n"
             L"RAW (DNG / CR2 / CR3 / NEF / ARW / ORF / RW2 / RAF / PEF \u7B49) /\n"
             L"Audio (MP3 / FLAC / M4A / M4B / OGG / OPUS / WMA / WAV / AIFF)\n\n"

@@ -14,7 +14,9 @@ int ifcover_is_supported_audio_ext(const wchar_t *ext)
     static const wchar_t *const exts[] = {
         L"mp3", L"flac", L"m4a", L"m4b",
         L"ogg", L"opus", L"wma",
-        L"wav", L"aif", L"aiff"
+        L"wav", L"aif", L"aiff",
+        L"dsf", L"wv", L"ape", L"mpc",
+        L"mka", L"mp4", L"m4v", L"mov", L"mkv", L"webm"
     };
     size_t i;
     if (!ext || !ext[0])
@@ -82,10 +84,25 @@ int ifcover_is_audio_magic(const uint8_t *buf, size_t len, int has_audio_ext)
         (memcmp(buf + 8, "AIFF", 4) == 0 || memcmp(buf + 8, "AIFC", 4) == 0))
         return 1;
 
-    /* M4A / M4B (ISO BMFF ftyp) */
+    /* DSF (DSD Stream File) */
+    if (memcmp(buf, "DSD ", 4) == 0)
+        return 1;
+
+    /* WavPack / Monkey's Audio / Musepack */
+    if (memcmp(buf, "wvpk", 4) == 0 || memcmp(buf, "MAC ", 4) == 0 ||
+        memcmp(buf, "MPCK", 4) == 0 || memcmp(buf, "MP+", 3) == 0)
+        return 1;
+
+    /* Matroska / WebM (EBML header: 1A 45 DF A3) */
+    if (buf[0] == 0x1A && buf[1] == 0x45 && buf[2] == 0xDF && buf[3] == 0xA3)
+        return 1;
+
+    /* M4A / M4B / MP4 / M4V / MOV (ISO BMFF ftyp) */
     if (len >= 12 && memcmp(buf + 4, "ftyp", 4) == 0) {
         if (memcmp(buf + 8, "M4A ", 4) == 0 || memcmp(buf + 8, "M4B ", 4) == 0 ||
-            memcmp(buf + 8, "M4P ", 4) == 0)
+            memcmp(buf + 8, "M4P ", 4) == 0 || memcmp(buf + 8, "M4V ", 4) == 0 ||
+            memcmp(buf + 8, "mp41", 4) == 0 || memcmp(buf + 8, "mp42", 4) == 0 ||
+            memcmp(buf + 8, "isom", 4) == 0 || memcmp(buf + 8, "qt  ", 4) == 0)
             return 1;
         if (has_audio_ext && memcmp(buf + 8, "crx ", 4) != 0)
             return 1;
@@ -1087,6 +1104,418 @@ static void scan_aiff(AudioReader *r, AudioCover *best)
 }
 
 /* -------------------------------------------------------------------------
+ * DSF (DSD Stream File): metadata_offset at byte 20 points to ID3v2
+ * ------------------------------------------------------------------------- */
+
+static void scan_dsf(AudioReader *r, AudioCover *best)
+{
+    uint8_t hdr[28];
+    uint64_t meta_off;
+
+    if (!audio_read_at(r, 0, hdr, 28))
+        return;
+    if (memcmp(hdr, "DSD ", 4) != 0)
+        return;
+    meta_off = rd_u64_le(hdr + 20);
+    if (meta_off >= 28 && meta_off < r->size)
+        scan_id3v2_at(r, meta_off, r->size, best);
+}
+
+/* -------------------------------------------------------------------------
+ * APEv2 tag scanner (WavPack .wv / Monkey's Audio .ape / Musepack .mpc)
+ * ------------------------------------------------------------------------- */
+
+static int ascii_contains_ci(const char *hay, const char *needle)
+{
+    size_t nlen = strlen(needle);
+    size_t i;
+    if (nlen == 0) return 1;
+    for (; *hay; hay++) {
+        for (i = 0; i < nlen; i++) {
+            char a = hay[i];
+            char b = needle[i];
+            if (!a) return 0;
+            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+            if (a != b) break;
+        }
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+
+static void scan_apev2_footer(AudioReader *r, AudioCover *best)
+{
+    uint64_t candidates[2];
+    int c;
+
+    if (r->size < 32)
+        return;
+    candidates[0] = r->size - 32;
+    candidates[1] = (r->size >= 160) ? (r->size - 160) : UINT64_MAX; /* before ID3v1 */
+
+    for (c = 0; c < 2; c++) {
+        uint8_t ftr[32];
+        uint32_t tag_size, item_count, i;
+        uint64_t tag_start;
+        uint8_t *buf;
+        size_t pos;
+
+        if (candidates[c] == UINT64_MAX)
+            continue;
+        if (!audio_read_at(r, candidates[c], ftr, 32))
+            continue;
+        if (memcmp(ftr, "APETAGEX", 8) != 0)
+            continue;
+
+        tag_size = rd_u32_le(ftr + 12); /* items + 32-byte footer */
+        item_count = rd_u32_le(ftr + 16);
+        if (tag_size <= 32 || tag_size > 16u * 1024u * 1024u || item_count == 0 || item_count > 1024)
+            continue;
+        if (candidates[c] + 32 < (uint64_t)tag_size)
+            continue;
+
+        tag_start = candidates[c] + 32 - (uint64_t)tag_size;
+        buf = (uint8_t *)malloc(tag_size - 32);
+        if (!buf)
+            return;
+        if (!audio_read_at(r, tag_start, buf, tag_size - 32)) {
+            free(buf);
+            continue;
+        }
+
+        pos = 0;
+        for (i = 0; i < item_count && pos + 8 < (size_t)(tag_size - 32); i++) {
+            uint32_t val_len = rd_u32_le(buf + pos);
+            uint32_t flags = rd_u32_le(buf + pos + 4);
+            size_t key_start = pos + 8;
+            size_t key_end = key_start;
+            size_t val_pos;
+
+            while (key_end < (size_t)(tag_size - 32) && buf[key_end] != 0)
+                key_end++;
+            if (key_end >= (size_t)(tag_size - 32))
+                break;
+            val_pos = key_end + 1;
+            if (val_pos + val_len > (size_t)(tag_size - 32))
+                break;
+
+            /* Binary item (flags bits 2..1 == 1) with "Cover Art" key */
+            if (((flags >> 1) & 3u) == 1u &&
+                ascii_contains_ci((const char *)(buf + key_start), "cover art")) {
+                /* Payload is "<description>\0<image bytes>" */
+                const uint8_t *val = buf + val_pos;
+                size_t nul = 0;
+                while (nul < val_len && val[nul] != 0)
+                    nul++;
+                if (nul + 1 < val_len) {
+                    const uint8_t *img = val + nul + 1;
+                    size_t isz = val_len - (nul + 1);
+                    int prio = picture_type_priority(
+                        ascii_contains_ci((const char *)(buf + key_start), "front") ? 3u : 0u);
+                    consider_cover(best, img, isz, prio, NULL);
+                }
+            }
+
+            pos = val_pos + val_len;
+        }
+
+        free(buf);
+        if (best->data)
+            return;
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * Matroska / WebM (.mkv / .mka / .webm) Attachments cover art scanner
+ * ------------------------------------------------------------------------- */
+
+static int ebml_read_id(AudioReader *r, uint64_t pos, uint64_t end, uint32_t *out_id, size_t *out_len)
+{
+    uint8_t b0, rest[3];
+    size_t len = 1, i;
+    uint32_t id;
+
+    if (pos >= end || !audio_read_at(r, pos, &b0, 1) || b0 == 0)
+        return 0;
+    while (len <= 4 && (b0 & (0x80u >> (len - 1))) == 0)
+        len++;
+    if (len > 4 || pos + len > end)
+        return 0;
+
+    id = b0;
+    if (len > 1) {
+        if (!audio_read_at(r, pos + 1, rest, len - 1))
+            return 0;
+        for (i = 0; i < len - 1; i++)
+            id = (id << 8) | rest[i];
+    }
+    *out_id = id;
+    *out_len = len;
+    return 1;
+}
+
+static int ebml_read_vint(AudioReader *r, uint64_t pos, uint64_t end, uint64_t *out_val, size_t *out_len, int *out_unknown)
+{
+    uint8_t b0, rest[7];
+    size_t len = 1, i;
+    uint64_t val, all_ones;
+
+    if (pos >= end || !audio_read_at(r, pos, &b0, 1) || b0 == 0)
+        return 0;
+    while (len <= 8 && (b0 & (0x80u >> (len - 1))) == 0)
+        len++;
+    if (len > 8 || pos + len > end)
+        return 0;
+
+    val = b0 & ((0x80u >> (len - 1)) - 1u);
+    all_ones = (1ULL << (7u * len)) - 1ULL;
+    if (len > 1) {
+        if (!audio_read_at(r, pos + 1, rest, len - 1))
+            return 0;
+        for (i = 0; i < len - 1; i++)
+            val = (val << 8) | rest[i];
+    }
+    *out_val = val;
+    *out_len = len;
+    if (out_unknown)
+        *out_unknown = (val == all_ones) ? 1 : 0;
+    return 1;
+}
+
+static void scan_mkv_attached_file(AudioReader *r, uint64_t pos, uint64_t end, AudioCover *best)
+{
+    char fname[256] = "";
+    char mime[128] = "";
+    uint64_t data_pos = 0, data_size = 0;
+
+    while (pos < end) {
+        uint32_t id = 0;
+        uint64_t sz = 0;
+        size_t id_len = 0, sz_len = 0;
+        int unk = 0;
+        if (!ebml_read_id(r, pos, end, &id, &id_len))
+            break;
+        pos += id_len;
+        if (!ebml_read_vint(r, pos, end, &sz, &sz_len, &unk) || unk)
+            break;
+        pos += sz_len;
+        if (sz > end - pos)
+            break;
+
+        if (id == 0x466Eu && sz > 0 && sz < sizeof(fname)) {
+            audio_read_at(r, pos, fname, (size_t)sz);
+            fname[sz] = '\0';
+        } else if (id == 0x4660u && sz > 0 && sz < sizeof(mime)) {
+            audio_read_at(r, pos, mime, (size_t)sz);
+            mime[sz] = '\0';
+        } else if (id == 0x465Cu && sz > 0 && sz <= 16ULL * 1024ULL * 1024ULL) {
+            data_pos = pos;
+            data_size = sz;
+        }
+        pos += sz;
+    }
+
+    if (data_size > 0 && data_pos > 0) {
+        int is_img = (mime[0] && _strnicmp(mime, "image/", 6) == 0);
+        if (!is_img && fname[0]) {
+            is_img = ascii_contains_ci(fname, ".jpg") ||
+                     ascii_contains_ci(fname, ".jpeg") ||
+                     ascii_contains_ci(fname, ".png") ||
+                     ascii_contains_ci(fname, ".webp");
+        }
+        if (is_img) {
+            uint8_t *buf = (uint8_t *)malloc((size_t)data_size);
+            if (buf) {
+                if (audio_read_at(r, data_pos, buf, (size_t)data_size)) {
+                    int prio = picture_type_priority(
+                        (ascii_contains_ci(fname, "cover") ||
+                         ascii_contains_ci(fname, "folder") ||
+                         ascii_contains_ci(fname, "front")) ? 3u : 0u);
+                    consider_cover(best, buf, (size_t)data_size, prio, mime[0] ? mime : NULL);
+                }
+                free(buf);
+            }
+        }
+    }
+}
+
+static void scan_mkv_attachments(AudioReader *r, uint64_t pos, uint64_t end, AudioCover *best)
+{
+    int count = 0;
+    while (pos < end && count < 64) {
+        uint32_t id = 0;
+        uint64_t sz = 0;
+        size_t id_len = 0, sz_len = 0;
+        int unk = 0;
+        if (!ebml_read_id(r, pos, end, &id, &id_len))
+            break;
+        pos += id_len;
+        if (!ebml_read_vint(r, pos, end, &sz, &sz_len, &unk) || unk)
+            break;
+        pos += sz_len;
+        if (sz > end - pos)
+            break;
+
+        if (id == 0x61A7u) { /* AttachedFile */
+            scan_mkv_attached_file(r, pos, pos + sz, best);
+            count++;
+        }
+        pos += sz;
+    }
+}
+
+static int find_mkv_attachments_in_seekhead(
+    AudioReader *r,
+    uint64_t pos,
+    uint64_t end,
+    uint64_t *out_rel_pos)
+{
+    while (pos < end) {
+        uint32_t id = 0;
+        uint64_t sz = 0;
+        size_t id_len = 0, sz_len = 0;
+        int unk = 0;
+        if (!ebml_read_id(r, pos, end, &id, &id_len))
+            break;
+        pos += id_len;
+        if (!ebml_read_vint(r, pos, end, &sz, &sz_len, &unk) || unk)
+            break;
+        pos += sz_len;
+        if (sz > end - pos)
+            break;
+
+        if (id == 0x4DBBu) { /* Seek */
+            uint64_t sp = pos, send = pos + sz;
+            uint32_t target_id = 0;
+            uint64_t target_pos = 0;
+            int has_id = 0, has_pos = 0;
+            while (sp < send) {
+                uint32_t sid = 0;
+                uint64_t ssz = 0;
+                size_t sid_len = 0, ssz_len = 0;
+                int sunk = 0;
+                if (!ebml_read_id(r, sp, send, &sid, &sid_len))
+                    break;
+                sp += sid_len;
+                if (!ebml_read_vint(r, sp, send, &ssz, &ssz_len, &sunk) || sunk)
+                    break;
+                sp += ssz_len;
+                if (ssz > send - sp)
+                    break;
+                if (sid == 0x53ABu && ssz >= 1 && ssz <= 4) { /* SeekID */
+                    uint8_t ib[4];
+                    uint64_t k;
+                    if (audio_read_at(r, sp, ib, (size_t)ssz)) {
+                        target_id = 0;
+                        for (k = 0; k < ssz; k++)
+                            target_id = (target_id << 8) | ib[k];
+                        has_id = 1;
+                    }
+                } else if (sid == 0x53ACu && ssz >= 1 && ssz <= 8) { /* SeekPosition */
+                    uint8_t pb[8];
+                    uint64_t k;
+                    if (audio_read_at(r, sp, pb, (size_t)ssz)) {
+                        target_pos = 0;
+                        for (k = 0; k < ssz; k++)
+                            target_pos = (target_pos << 8) | pb[k];
+                        has_pos = 1;
+                    }
+                }
+                sp += ssz;
+            }
+            if (has_id && has_pos && target_id == 0x1941A469u) {
+                *out_rel_pos = target_pos;
+                return 1;
+            }
+        }
+        pos += sz;
+    }
+    return 0;
+}
+
+static void scan_mkv(AudioReader *r, AudioCover *best)
+{
+    uint64_t pos = 0, seg_data_start = 0, seg_end = r->size;
+    int top_scanned = 0;
+
+    /* Skip EBML header (0x1A45DFA3) and enter Segment (0x18538067) */
+    while (pos < r->size && top_scanned < 8) {
+        uint32_t id = 0;
+        uint64_t sz = 0;
+        size_t id_len = 0, sz_len = 0;
+        int unk = 0;
+        if (!ebml_read_id(r, pos, r->size, &id, &id_len))
+            return;
+        pos += id_len;
+        if (!ebml_read_vint(r, pos, r->size, &sz, &sz_len, &unk))
+            return;
+        pos += sz_len;
+        top_scanned++;
+
+        if (id == 0x18538067u) { /* Segment */
+            seg_data_start = pos;
+            seg_end = (unk || sz > r->size - pos) ? r->size : (pos + sz);
+            break;
+        }
+        if (unk || sz > r->size - pos)
+            return;
+        pos += sz;
+    }
+
+    if (seg_data_start == 0)
+        return;
+
+    /* Scan top-level Segment children (stop at first Cluster to stay instant on multi-GB MKVs) */
+    pos = seg_data_start;
+    top_scanned = 0;
+    while (pos < seg_end && top_scanned < 32) {
+        uint32_t id = 0;
+        uint64_t sz = 0;
+        size_t id_len = 0, sz_len = 0;
+        int unk = 0;
+        if (!ebml_read_id(r, pos, seg_end, &id, &id_len))
+            break;
+        pos += id_len;
+        if (!ebml_read_vint(r, pos, seg_end, &sz, &sz_len, &unk))
+            break;
+        pos += sz_len;
+        top_scanned++;
+
+        if (id == 0x1941A469u && !unk && sz <= seg_end - pos) {
+            scan_mkv_attachments(r, pos, pos + sz, best);
+            return;
+        } else if (id == 0x114D9B74u && !unk && sz <= seg_end - pos) {
+            /* SeekHead: jump directly to Attachments even if it's at the end of a huge MKV */
+            uint64_t att_rel = 0;
+            if (find_mkv_attachments_in_seekhead(r, pos, pos + sz, &att_rel)) {
+                uint64_t att_pos = seg_data_start + att_rel;
+                uint32_t aid = 0;
+                uint64_t asz = 0;
+                size_t aid_len = 0, asz_len = 0;
+                int aunk = 0;
+                if (att_pos < seg_end &&
+                    ebml_read_id(r, att_pos, seg_end, &aid, &aid_len) &&
+                    aid == 0x1941A469u &&
+                    ebml_read_vint(r, att_pos + aid_len, seg_end, &asz, &asz_len, &aunk) &&
+                    !aunk && asz <= seg_end - (att_pos + aid_len + asz_len)) {
+                    scan_mkv_attachments(r, att_pos + aid_len + asz_len,
+                                         att_pos + aid_len + asz_len + asz, best);
+                    return;
+                }
+            }
+        } else if (id == 0x1F43B675u) {
+            /* Cluster: media payload begins; stop linear scan */
+            break;
+        }
+
+        if (unk || sz > seg_end - pos)
+            break;
+        pos += sz;
+    }
+}
+
+/* -------------------------------------------------------------------------
  * Dispatcher & Susie entry points
  * ------------------------------------------------------------------------- */
 
@@ -1117,6 +1546,13 @@ static int extract_audio_cover(const IfCoverInput *in, AudioCover *best)
         } else if (hlen >= 12 && memcmp(hdr, "FORM", 4) == 0 &&
                    (memcmp(hdr + 8, "AIFF", 4) == 0 || memcmp(hdr + 8, "AIFC", 4) == 0)) {
             scan_aiff(&r, best);
+        } else if (memcmp(hdr, "DSD ", 4) == 0) {
+            scan_dsf(&r, best);
+        } else if (memcmp(hdr, "wvpk", 4) == 0 || memcmp(hdr, "MAC ", 4) == 0 ||
+                   memcmp(hdr, "MPCK", 4) == 0 || memcmp(hdr, "MP+", 3) == 0) {
+            scan_apev2_footer(&r, best);
+        } else if (hdr[0] == 0x1A && hdr[1] == 0x45 && hdr[2] == 0xDF && hdr[3] == 0xA3) {
+            scan_mkv(&r, best);
         } else if (hlen >= 12 && memcmp(hdr + 4, "ftyp", 4) == 0) {
             scan_mp4_boxes(&r, 0, r.size, 0, 0, best);
         }

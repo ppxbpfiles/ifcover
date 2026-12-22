@@ -102,6 +102,7 @@ void ifcover_get_config(IfCoverConfig *cfg)
     wcsncpy(cfg->im_args, IFCOVER_DEFAULT_IM_ARGS, 511);
     cfg->im_args[511] = L'\0';
     cfg->susie_exclude[0] = L'\0';
+    cfg->preview_only_exts[0] = L'\0';
 
     if (!get_ini_path(ini, (DWORD)(sizeof(ini) / sizeof(ini[0]))))
         return;
@@ -170,6 +171,7 @@ void ifcover_get_config(IfCoverConfig *cfg)
         }
 
         GetPrivateProfileStringW(L"ifcover", L"SusieExclude", L"", cfg->susie_exclude, 512, ini);
+        GetPrivateProfileStringW(L"ifcover", L"PreviewOnlyExts", L"", cfg->preview_only_exts, 512, ini);
     }
 }
 
@@ -226,5 +228,53 @@ int ifcover_save_config(const IfCoverConfig *cfg)
     WritePrivateProfileStringW(L"ifcover", L"ImageMagickArgs",
         cfg->im_args[0] ? cfg->im_args : IFCOVER_DEFAULT_IM_ARGS, ini);
     WritePrivateProfileStringW(L"ifcover", L"SusieExclude", cfg->susie_exclude, ini);
+    WritePrivateProfileStringW(L"ifcover", L"PreviewOnlyExts", cfg->preview_only_exts, ini);
     return 1;
+}
+
+int ifcover_is_preview_only_ext(const IfCoverConfig *cfg, const wchar_t *ext)
+{
+    const wchar_t *p;
+
+    if (!cfg || !cfg->preview_only_exts[0])
+        return 0;
+
+    p = cfg->preview_only_exts;
+    while (*p) {
+        const wchar_t *tok;
+        size_t tlen = 0;
+
+        while (*p == L';' || *p == L',' || *p == L' ' || *p == L'\t')
+            p++;
+        if (!*p)
+            break;
+
+        tok = p;
+        while (*p && *p != L';' && *p != L',' && *p != L' ' && *p != L'\t') {
+            p++;
+            tlen++;
+        }
+
+        /* Allow wildcard "*" or "all" for all formats */
+        if ((tlen == 1 && tok[0] == L'*') ||
+            (tlen == 3 && _wcsnicmp(tok, L"all", 3) == 0)) {
+            return 1;
+        }
+
+        /* Strip optional leading "*." or "." */
+        if (tlen >= 2 && tok[0] == L'*' && tok[1] == L'.') {
+            tok += 2;
+            tlen -= 2;
+        } else if (tlen >= 1 && tok[0] == L'.') {
+            tok += 1;
+            tlen -= 1;
+        }
+
+        if (ext && ext[0] && tlen > 0 && wcslen(ext) == tlen &&
+            _wcsnicmp(tok, ext, tlen) == 0) {
+            return 1;
+        }
+    }
+
+    return 0;
 }
