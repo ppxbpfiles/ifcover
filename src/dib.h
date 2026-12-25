@@ -2,6 +2,17 @@
 #define IFCOVER_DIB_H
 
 #include "susie.h"
+#include "config.h"
+
+typedef struct IfCoverSusieDesc {
+    wchar_t name[MAX_PATH];
+    wchar_t default_exts[160];
+    wchar_t custom_exts[160];
+    int     enabled;
+} IfCoverSusieDesc;
+
+/* Enumerates detected sibling Susie 00IN plugins ordered by cfg->susie_priority. */
+int ifcover_list_sibling_plugins(const IfCoverConfig *cfg, IfCoverSusieDesc *out, int max_out);
 
 void ifcover_dib_init(void);
 void ifcover_dib_shutdown(void);

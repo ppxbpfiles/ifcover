@@ -228,7 +228,19 @@ static void ensure_sibling_plugins_loaded(void)
                 continue;
             }
 
-            get_pinfo(2, pexts, sizeof(pexts));
+            pexts[0] = '\0';
+            for (int infono = 2; infono < 64; infono += 2) {
+                char seg[256];
+                seg[0] = '\0';
+                if (get_pinfo(infono, seg, sizeof(seg)) <= 0 || !seg[0])
+                    break;
+                if (pexts[0] && strlen(pexts) + 1 < sizeof(pexts) - 1)
+                    strcat(pexts, ";");
+                if (strlen(pexts) + strlen(seg) < sizeof(pexts) - 1)
+                    strcat(pexts, seg);
+                else
+                    break;
+            }
             if (is_wildcard_or_container_filter(pexts)) {
                 if (!already_loaded) FreeLibrary(mod);
                 continue;
@@ -293,6 +305,162 @@ static int sibling_plugin_supports(
     return 0;
 }
 
+static int susie_token_rank_w(const wchar_t *name, const wchar_t *list)
+{
+    const wchar_t *p;
+    int rank = 0;
+    size_t nlen;
+    if (!name || !name[0] || !list || !list[0])
+        return 0;
+    nlen = wcslen(name);
+    p = list;
+    while (*p) {
+        const wchar_t *tok;
+        size_t tlen = 0;
+        while (*p == L',' || *p == L';' || *p == L' ' || *p == L'\t') p++;
+        if (!*p) break;
+        tok = p;
+        while (*p && *p != L',' && *p != L';') p++;
+        tlen = (size_t)(p - tok);
+        while (tlen > 0 && (tok[tlen - 1] == L' ' || tok[tlen - 1] == L'\t')) tlen--;
+        if (tlen > 0) {
+            rank++;
+            if (tlen == nlen && _wcsnicmp(tok, name, tlen) == 0)
+                return rank;
+        }
+    }
+    return 0;
+}
+
+static int susie_find_ext_rule_w(const wchar_t *name, const wchar_t *rules, wchar_t *out, size_t cap)
+{
+    const wchar_t *p;
+    size_t nlen;
+    if (out && cap > 0) out[0] = L'\0';
+    if (!name || !name[0] || !rules || !rules[0])
+        return 0;
+    nlen = wcslen(name);
+    p = rules;
+    while (*p) {
+        const wchar_t *entry = p, *eq = NULL;
+        size_t elen, klen;
+        while (*p && *p != L'|') {
+            if (*p == L'=' && !eq) eq = p;
+            p++;
+        }
+        elen = (size_t)(p - entry);
+        if (*p == L'|') p++;
+        if (!eq || elen == 0) continue;
+        while (entry < eq && (*entry == L' ' || *entry == L'\t')) entry++;
+        klen = (size_t)(eq - entry);
+        while (klen > 0 && (entry[klen - 1] == L' ' || entry[klen - 1] == L'\t')) klen--;
+        if (klen == nlen && _wcsnicmp(entry, name, klen) == 0) {
+            const wchar_t *val = eq + 1;
+            size_t vlen = (size_t)((entry + (elen - (size_t)(entry - (eq - klen)))) - val);
+            (void)vlen;
+            {
+                const wchar_t *vend = eq + 1;
+                while (*vend && *vend != L'|') vend++;
+                while (val < vend && (*val == L' ' || *val == L'\t')) val++;
+                while (vend > val && (vend[-1] == L' ' || vend[-1] == L'\t')) vend--;
+                if (vend > val) {
+                    size_t copy_n = (size_t)(vend - val);
+                    if (out && cap > 0) {
+                        if (copy_n >= cap) copy_n = cap - 1;
+                        memcpy(out, val, copy_n * sizeof(wchar_t));
+                        out[copy_n] = L'\0';
+                    }
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static int susie_ext_matches_rule_w(const wchar_t *path, const wchar_t *rule)
+{
+    const wchar_t *dot = NULL, *p = path;
+    const wchar_t *ext;
+    size_t elen;
+    if (!rule || !rule[0]) return 1;
+    if (!path || !path[0]) return 0;
+    while (*p) {
+        if (*p == L'\\' || *p == L'/') dot = NULL;
+        else if (*p == L'.') dot = p + 1;
+        p++;
+    }
+    if (!dot || !dot[0]) return 0;
+    ext = dot;
+    elen = wcslen(ext);
+
+    p = rule;
+    while (*p) {
+        const wchar_t *tok;
+        size_t tlen;
+        while (*p == L';' || *p == L',' || *p == L' ' || *p == L'\t') p++;
+        if (!*p) break;
+        tok = p;
+        while (*p && *p != L';' && *p != L',' && *p != L' ' && *p != L'\t') p++;
+        tlen = (size_t)(p - tok);
+        if (tlen == 1 && tok[0] == L'*') return 1;
+        if (tlen == 3 && tok[0] == L'*' && tok[1] == L'.' && tok[2] == L'*') return 1;
+        if (tlen >= 2 && tok[0] == L'*' && tok[1] == L'.') { tok += 2; tlen -= 2; }
+        else if (tlen >= 1 && tok[0] == L'.') { tok += 1; tlen -= 1; }
+        if (tlen == elen && _wcsnicmp(tok, ext, elen) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static int build_ordered_sibling_indices(const IfCoverConfig *cfg, int *order, int max_n)
+{
+    int n = g_num_siblings;
+    int i, j;
+    if (n > max_n) n = max_n;
+    for (i = 0; i < n; i++) order[i] = i;
+
+    for (i = 0; i < n; i++) {
+        for (j = i + 1; j < n; j++) {
+            int ia = order[i], ib = order[j];
+            int ra = (cfg && cfg->susie_priority[0]) ? susie_token_rank_w(g_siblings[ia].filename, cfg->susie_priority) : 0;
+            int rb = (cfg && cfg->susie_priority[0]) ? susie_token_rank_w(g_siblings[ib].filename, cfg->susie_priority) : 0;
+            int swap = 0;
+            if (ra > 0 && rb > 0) swap = (rb < ra);
+            else if (rb > 0) swap = 1;
+            else if (ra == 0 && rb == 0) swap = (_wcsicmp(g_siblings[ib].filename, g_siblings[ia].filename) < 0);
+            if (swap) {
+                order[i] = ib;
+                order[j] = ia;
+            }
+        }
+    }
+    return n;
+}
+
+int ifcover_list_sibling_plugins(const IfCoverConfig *cfg, IfCoverSusieDesc *out, int max_out)
+{
+    int order[MAX_SIBLING_PLUGINS];
+    int n, i;
+    if (!out || max_out <= 0) return 0;
+    ensure_sibling_plugins_loaded();
+    n = build_ordered_sibling_indices(cfg, order, MAX_SIBLING_PLUGINS);
+    if (n > max_out) n = max_out;
+    for (i = 0; i < n; i++) {
+        const SiblingPlugin *sp = &g_siblings[order[i]];
+        IfCoverSusieDesc *d = &out[i];
+        memset(d, 0, sizeof(*d));
+        wcsncpy(d->name, sp->filename, MAX_PATH - 1);
+        d->name[MAX_PATH - 1] = L'\0';
+        MultiByteToWideChar(CP_ACP, 0, sp->ext_filter, -1, d->default_exts, 160);
+        d->default_exts[159] = L'\0';
+        if (cfg)
+            susie_find_ext_rule_w(sp->filename, cfg->susie_ext_rules, d->custom_exts, 160);
+        d->enabled = (cfg && is_plugin_excluded_w(sp->filename, cfg->susie_exclude)) ? 0 : 1;
+    }
+    return n;
+}
+
 static int try_sibling_plugins(
     const IfCoverConfig *cfg,
     const uint8_t *data,
@@ -308,7 +476,8 @@ static int try_sibling_plugins(
     const wchar_t *hw = (hint_name && hint_name[0]) ? hint_name : L"image.bin";
     char ha[260] = "image.bin";
     char ext_a[32] = "";
-    int pass, i;
+    int order[MAX_SIBLING_PLUGINS];
+    int n_ord, pass, i;
     int ret = SPI_NOT_SUPPORT;
 
     if (InterlockedIncrement(&g_fallback_depth) > 1) {
@@ -322,19 +491,29 @@ static int try_sibling_plugins(
         return SPI_NOT_SUPPORT;
     }
 
+    n_ord = build_ordered_sibling_indices(cfg, order, MAX_SIBLING_PLUGINS);
     memset(hdr, 0, sizeof(hdr));
     memcpy(hdr, data, (size < sizeof(hdr)) ? size : sizeof(hdr));
     WideCharToMultiByte(CP_ACP, 0, hw, -1, ha, sizeof(ha), NULL, NULL);
     extract_ext_ascii(hw, ext_a, sizeof(ext_a));
 
-    /* Pass 0: plugins whose declared extension filter matches hint_name; Pass 1: remaining plugins */
+    /* Pass 0: plugins whose custom/declared extension filter matches hint_name; Pass 1: remaining plugins */
     for (pass = 0; pass < 2; pass++) {
-        for (i = 0; i < g_num_siblings; i++) {
-            const SiblingPlugin *sp = &g_siblings[i];
-            int ext_match = (ext_a[0] != '\0') && ext_list_contains_a(sp->ext_filter, ext_a);
-            if ((pass == 0 && !ext_match) || (pass == 1 && ext_match))
-                continue;
+        for (i = 0; i < n_ord; i++) {
+            const SiblingPlugin *sp = &g_siblings[order[i]];
+            wchar_t custom_rule[160];
+            int has_rule = (cfg && susie_find_ext_rule_w(sp->filename, cfg->susie_ext_rules, custom_rule, 160));
+            int ext_match;
             if (cfg && is_plugin_excluded_w(sp->filename, cfg->susie_exclude))
+                continue;
+            if (has_rule) {
+                if (!susie_ext_matches_rule_w(hw, custom_rule))
+                    continue;
+                ext_match = 1;
+            } else {
+                ext_match = (ext_a[0] != '\0') && ext_list_contains_a(sp->ext_filter, ext_a);
+            }
+            if ((pass == 0 && !ext_match) || (pass == 1 && ext_match))
                 continue;
 
             if (!sibling_plugin_supports(sp, hw, ha, hdr))
@@ -1764,56 +1943,69 @@ static int try_sibling_plugins_file(
     WideCharToMultiByte(CP_ACP, 0, path, -1, path_a, sizeof(path_a), NULL, NULL);
     extract_ext_ascii(path, ext_a, sizeof(ext_a));
 
-    for (pass = 0; pass < 2; pass++) {
-        for (i = 0; i < g_num_siblings; i++) {
-            const SiblingPlugin *sp = &g_siblings[i];
-            int ext_match = (ext_a[0] != '\0') && ext_list_contains_a(sp->ext_filter, ext_a);
-            if ((pass == 0 && !ext_match) || (pass == 1 && ext_match))
-                continue;
-            if (cfg && is_plugin_excluded_w(sp->filename, cfg->susie_exclude))
-                continue;
-            if (!sibling_plugin_supports(sp, path, path_a, hdr))
-                continue;
+    {
+        int order[MAX_SIBLING_PLUGINS];
+        int n_ord = build_ordered_sibling_indices(cfg, order, MAX_SIBLING_PLUGINS);
+        for (pass = 0; pass < 2; pass++) {
+            for (i = 0; i < n_ord; i++) {
+                const SiblingPlugin *sp = &g_siblings[order[i]];
+                wchar_t custom_rule[160];
+                int has_rule = (cfg && susie_find_ext_rule_w(sp->filename, cfg->susie_ext_rules, custom_rule, 160));
+                int ext_match;
+                if (cfg && is_plugin_excluded_w(sp->filename, cfg->susie_exclude))
+                    continue;
+                if (has_rule) {
+                    if (!susie_ext_matches_rule_w(path, custom_rule))
+                        continue;
+                    ext_match = 1;
+                } else {
+                    ext_match = (ext_a[0] != '\0') && ext_list_contains_a(sp->ext_filter, ext_a);
+                }
+                if ((pass == 0 && !ext_match) || (pass == 1 && ext_match))
+                    continue;
+                if (!sibling_plugin_supports(sp, path, path_a, hdr))
+                    continue;
 
-            if (want_info_only) {
-                int r = SPI_NOT_SUPPORT;
-                if (sp->get_info_w)
-                    r = sp->get_info_w(path, 0, SPI_INPUT_DISK, lpInfo);
-                else if (sp->get_info && path_a[0])
-                    r = sp->get_info(path_a, 0, SPI_INPUT_DISK, lpInfo);
-                if (r == SPI_ALL_RIGHT && lpInfo->width > 0 && lpInfo->height > 0) {
-                    ret = SPI_ALL_RIGHT;
-                    goto done;
-                }
-            } else {
-                int r = SPI_NOT_SUPPORT;
-                if (max_size > 0 && (sp->get_preview_w || sp->get_preview)) {
-                    *pHBInfo = NULL;
-                    *pHBm = NULL;
-                    if (sp->get_preview_w)
-                        r = sp->get_preview_w(path, 0, SPI_INPUT_DISK, pHBInfo, pHBm, NULL, 0);
-                    else if (path_a[0])
-                        r = sp->get_preview(path_a, 0, SPI_INPUT_DISK, pHBInfo, pHBm, NULL, 0);
-                    if (r == SPI_ALL_RIGHT && *pHBInfo && *pHBm) {
+                if (want_info_only) {
+                    int r = SPI_NOT_SUPPORT;
+                    if (sp->get_info_w)
+                        r = sp->get_info_w(path, 0, SPI_INPUT_DISK, lpInfo);
+                    else if (sp->get_info && path_a[0])
+                        r = sp->get_info(path_a, 0, SPI_INPUT_DISK, lpInfo);
+                    if (r == SPI_ALL_RIGHT && lpInfo->width > 0 && lpInfo->height > 0) {
                         ret = SPI_ALL_RIGHT;
                         goto done;
                     }
-                    if (*pHBInfo) { LocalFree(*pHBInfo); *pHBInfo = NULL; }
-                    if (*pHBm)    { LocalFree(*pHBm);    *pHBm = NULL; }
-                }
-                if (sp->get_picture_w || sp->get_picture) {
-                    *pHBInfo = NULL;
-                    *pHBm = NULL;
-                    if (sp->get_picture_w)
-                        r = sp->get_picture_w(path, 0, SPI_INPUT_DISK, pHBInfo, pHBm, NULL, 0);
-                    else if (path_a[0])
-                        r = sp->get_picture(path_a, 0, SPI_INPUT_DISK, pHBInfo, pHBm, NULL, 0);
-                    if (r == SPI_ALL_RIGHT && *pHBInfo && *pHBm) {
-                        ret = SPI_ALL_RIGHT;
-                        goto done;
+                } else {
+                    int r = SPI_NOT_SUPPORT;
+                    if (max_size > 0 && (sp->get_preview_w || sp->get_preview)) {
+                        *pHBInfo = NULL;
+                        *pHBm = NULL;
+                        if (sp->get_preview_w)
+                            r = sp->get_preview_w(path, 0, SPI_INPUT_DISK, pHBInfo, pHBm, NULL, 0);
+                        else if (path_a[0])
+                            r = sp->get_preview(path_a, 0, SPI_INPUT_DISK, pHBInfo, pHBm, NULL, 0);
+                        if (r == SPI_ALL_RIGHT && *pHBInfo && *pHBm) {
+                            ret = SPI_ALL_RIGHT;
+                            goto done;
+                        }
+                        if (*pHBInfo) { LocalFree(*pHBInfo); *pHBInfo = NULL; }
+                        if (*pHBm)    { LocalFree(*pHBm);    *pHBm = NULL; }
                     }
-                    if (*pHBInfo) { LocalFree(*pHBInfo); *pHBInfo = NULL; }
-                    if (*pHBm)    { LocalFree(*pHBm);    *pHBm = NULL; }
+                    if (sp->get_picture_w || sp->get_picture) {
+                        *pHBInfo = NULL;
+                        *pHBm = NULL;
+                        if (sp->get_picture_w)
+                            r = sp->get_picture_w(path, 0, SPI_INPUT_DISK, pHBInfo, pHBm, NULL, 0);
+                        else if (path_a[0])
+                            r = sp->get_picture(path_a, 0, SPI_INPUT_DISK, pHBInfo, pHBm, NULL, 0);
+                        if (r == SPI_ALL_RIGHT && *pHBInfo && *pHBm) {
+                            ret = SPI_ALL_RIGHT;
+                            goto done;
+                        }
+                        if (*pHBInfo) { LocalFree(*pHBInfo); *pHBInfo = NULL; }
+                        if (*pHBm)    { LocalFree(*pHBm);    *pHBm = NULL; }
+                    }
                 }
             }
         }

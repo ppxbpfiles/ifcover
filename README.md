@@ -109,7 +109,9 @@ PreferCoverName=1
 RarFastFirstImage=1
 OverlayBadge=0
 FallbackOrder=susie
+SusiePriority=
 SusieExclude=
+SusieExtRules=
 UseImageMagick=0
 ImageMagickExe=magick.exe
 ImageMagickArgs={in} {resize} -background white -alpha remove -alpha off -depth 8 bmp3:-
@@ -127,7 +129,9 @@ PreviewOnlyExts=
 | `RarFastFirstImage` | `1` | `0` / `1` | `1`: `UnRAR64.dll` / `UnRAR.dll` で先頭画像を高速展開、`0`: `7z.dll` で全件走査 |
 | `OverlayBadge` | `0` | `0` / `1` / `2` | `0`: 無効、`1`: 画像の右下に形式バッジを表示、`2`: `GetPreview` 時のみ表示 |
 | `FallbackOrder` | `susie` | `susie` / `magick` / `magick_only` / `none` | WIC 失敗時の代替順（`susie`: Susie→ImageMagick、`magick`: ImageMagick→Susie、`magick_only`: ImageMagick のみ、`none`: 代替なし） |
-| `SusieExclude` | 空欄 | `;` 区切りのプラグイン名 | 自動探索から除外する Susie プラグイン名（例: `ifbad.sph;ifgif.sph`、拡張子省略も可） |
+| `SusiePriority` | 空欄 | `,` または `;` 区切りのプラグイン名 | 代替処理で優先して使う Susie プラグインの順序（設定画面「プラグイン管理」で並び替え可） |
+| `SusieExclude` | 空欄 | `;` 区切りのプラグイン名 | 自動探索から除外する Susie プラグイン名（設定画面「プラグイン管理」のチェックボックスで切替可） |
+| `SusieExtRules` | 空欄 | `\|` 区切りの `プラグイン名=拡張子` | プラグインごとの対象拡張子指定（例: `ifwebp.sph=*.webp;*.avif\|ifjxl.sph=*.jxl`、設定画面「プラグイン管理」で設定可） |
 | `UseImageMagick` | `0` | `0` / `1` | `1`: WIC 失敗時の代替として ImageMagick を有効化 |
 | `ImageMagickExe` | `magick.exe` | ファイル名またはパス | 実行ファイル名のみ指定時はプラグイン同フォルダ → `tools\` → 親フォルダ → `PATH` から自動検出。パス指定も可 |
 | `ImageMagickArgs` | 上記参照 | コマンドライン雛形 | `{in}`（`webp:-[0]` 等の入力指定）、`{ext}`（拡張子）、`{resize}`（`GetPreview` 時の縮小指定）、`{max}`（最大辺数値）を展開 |

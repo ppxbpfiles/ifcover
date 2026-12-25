@@ -102,6 +102,8 @@ void ifcover_get_config(IfCoverConfig *cfg)
     wcsncpy(cfg->im_args, IFCOVER_DEFAULT_IM_ARGS, 511);
     cfg->im_args[511] = L'\0';
     cfg->susie_exclude[0] = L'\0';
+    cfg->susie_priority[0] = L'\0';
+    cfg->susie_ext_rules[0] = L'\0';
     cfg->preview_only_exts[0] = L'\0';
 
     if (!get_ini_path(ini, (DWORD)(sizeof(ini) / sizeof(ini[0]))))
@@ -171,6 +173,8 @@ void ifcover_get_config(IfCoverConfig *cfg)
         }
 
         GetPrivateProfileStringW(L"ifcover", L"SusieExclude", L"", cfg->susie_exclude, 512, ini);
+        GetPrivateProfileStringW(L"ifcover", L"SusiePriority", L"", cfg->susie_priority, 512, ini);
+        GetPrivateProfileStringW(L"ifcover", L"SusieExtRules", L"", cfg->susie_ext_rules, 2048, ini);
         GetPrivateProfileStringW(L"ifcover", L"PreviewOnlyExts", L"", cfg->preview_only_exts, 512, ini);
     }
 }
@@ -228,6 +232,8 @@ int ifcover_save_config(const IfCoverConfig *cfg)
     WritePrivateProfileStringW(L"ifcover", L"ImageMagickArgs",
         cfg->im_args[0] ? cfg->im_args : IFCOVER_DEFAULT_IM_ARGS, ini);
     WritePrivateProfileStringW(L"ifcover", L"SusieExclude", cfg->susie_exclude, ini);
+    WritePrivateProfileStringW(L"ifcover", L"SusiePriority", cfg->susie_priority, ini);
+    WritePrivateProfileStringW(L"ifcover", L"SusieExtRules", cfg->susie_ext_rules, ini);
     WritePrivateProfileStringW(L"ifcover", L"PreviewOnlyExts", cfg->preview_only_exts, ini);
     return 1;
 }

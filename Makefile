@@ -5,7 +5,7 @@ LJP_VER := 3.2.2
 LJP_DIR := third_party/libjpeg-turbo
 CFLAGS := -O2 -Wall -Wextra -Wno-cast-function-type -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0601 -I$(LJP_DIR)/include
 LDFLAGS := -shared -static-libgcc -Wl,--kill-at -Wl,--enable-stdcall-fixup
-LIBS := -luser32 -lole32 -loleaut32 -luuid -lwindowscodecs
+LIBS := -luser32 -lcomctl32 -lole32 -loleaut32 -luuid -lwindowscodecs
 
 SRCS := src/ifcover.c src/config.c src/config_dlg.c src/dib.c src/badge.c \
         src/pdf_handler.c src/zip_reader.c src/archive_handler.c src/mobi_handler.c \
@@ -13,7 +13,7 @@ SRCS := src/ifcover.c src/config.c src/config_dlg.c src/dib.c src/badge.c \
         src/thumb_handler.c
 DEF  := src/ifcover.def
 
-VERSION ?= v1.3.0
+VERSION ?= v1.3.1
 
 .PHONY: all clean x64 x86 deps dist
 

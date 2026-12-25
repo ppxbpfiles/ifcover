@@ -35,7 +35,9 @@ typedef struct IfCoverConfig {
     int     im_timeout_ms;        /* Process timeout in ms (default 10000) */
     wchar_t im_exe[MAX_PATH];     /* Executable name or path (default magick.exe) */
     wchar_t im_args[512];         /* Argument template */
-    wchar_t susie_exclude[512];     /* Semicolon-separated sibling plugin names to exclude */
+    wchar_t susie_exclude[512];     /* Semicolon/comma-separated sibling plugin names to exclude */
+    wchar_t susie_priority[512];    /* Comma/semicolon-separated sibling plugin priority order */
+    wchar_t susie_ext_rules[2048];  /* Pipe-separated plugin=*.ext1;*.ext2 rules */
     wchar_t preview_only_exts[512]; /* Semicolon-separated extensions (or *) to handle in GetPreview only */
 } IfCoverConfig;
 
