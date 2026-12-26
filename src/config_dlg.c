@@ -182,9 +182,12 @@ static void sm_populate_list(HWND hDlg, SusieMgrState *st)
         ListView_SetCheckState(hLv, i, st->items[i].enabled ? TRUE : FALSE);
     }
     if (st->sel >= 0 && st->sel < st->count) {
+        const wchar_t *shown = st->items[st->sel].custom_exts[0]
+                             ? st->items[st->sel].custom_exts
+                             : st->items[st->sel].default_exts;
         ListView_SetItemState(hLv, st->sel, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
         ListView_EnsureVisible(hLv, st->sel, FALSE);
-        SetDlgItemTextW(hDlg, IDC_SM_EXT_EDIT, st->items[st->sel].custom_exts);
+        SetDlgItemTextW(hDlg, IDC_SM_EXT_EDIT, shown);
     } else {
         SetDlgItemTextW(hDlg, IDC_SM_EXT_EDIT, L"");
     }
@@ -198,9 +201,19 @@ static void sm_commit_cur_ext_edit(HWND hDlg, SusieMgrState *st)
     {
         wchar_t buf[160];
         wchar_t extcol[192];
+        wchar_t *s, *e;
         GetDlgItemTextW(hDlg, IDC_SM_EXT_EDIT, buf, 160);
-        wcsncpy(st->items[st->sel].custom_exts, buf, 159);
-        st->items[st->sel].custom_exts[159] = L'\0';
+        s = buf;
+        while (*s == L' ' || *s == L'\t') s++;
+        e = s + wcslen(s);
+        while (e > s && (e[-1] == L' ' || e[-1] == L'\t')) e--;
+        *e = L'\0';
+        if (!s[0] || (st->items[st->sel].default_exts[0] && _wcsicmp(s, st->items[st->sel].default_exts) == 0)) {
+            st->items[st->sel].custom_exts[0] = L'\0';
+        } else {
+            wcsncpy(st->items[st->sel].custom_exts, s, 159);
+            st->items[st->sel].custom_exts[159] = L'\0';
+        }
         if (hLv) {
             sm_format_ext_col(&st->items[st->sel], extcol, 192);
             ListView_SetItemText(hLv, st->sel, 2, extcol);
@@ -257,8 +270,12 @@ static INT_PTR CALLBACK susie_mgr_dlg_proc(HWND hDlg, UINT msg, WPARAM wParam, L
                 if ((nm->uNewState & LVIS_SELECTED) && !(nm->uOldState & LVIS_SELECTED)) {
                     sm_commit_cur_ext_edit(hDlg, st);
                     st->sel = nm->iItem;
-                    if (st->sel >= 0 && st->sel < st->count)
-                        SetDlgItemTextW(hDlg, IDC_SM_EXT_EDIT, st->items[st->sel].custom_exts);
+                    if (st->sel >= 0 && st->sel < st->count) {
+                        const wchar_t *shown = st->items[st->sel].custom_exts[0]
+                                             ? st->items[st->sel].custom_exts
+                                             : st->items[st->sel].default_exts;
+                        SetDlgItemTextW(hDlg, IDC_SM_EXT_EDIT, shown);
+                    }
                 }
                 if ((nm->uChanged & LVIF_STATE) &&
                     ((nm->uNewState & LVIS_STATEIMAGEMASK) != (nm->uOldState & LVIS_STATEIMAGEMASK))) {
@@ -309,7 +326,11 @@ static INT_PTR CALLBACK susie_mgr_dlg_proc(HWND hDlg, UINT msg, WPARAM wParam, L
             sm_commit_cur_ext_edit(hDlg, st);
             return TRUE;
         case IDC_SM_EXT_RESET:
-            SetDlgItemTextW(hDlg, IDC_SM_EXT_EDIT, L"");
+            if (st->sel >= 0 && st->sel < st->count) {
+                SetDlgItemTextW(hDlg, IDC_SM_EXT_EDIT, st->items[st->sel].default_exts);
+            } else {
+                SetDlgItemTextW(hDlg, IDC_SM_EXT_EDIT, L"");
+            }
             sm_commit_cur_ext_edit(hDlg, st);
             return TRUE;
         case IDOK: {
@@ -465,6 +486,72 @@ static void update_im_fields_enabled(HWND hDlg)
     if (hArgs) EnableWindow(hArgs, use_im);
 }
 
+static void add_cfg_tooltip(HWND hTT, HWND hDlg, int ctrl_id, const wchar_t *text)
+{
+    HWND hCtrl = GetDlgItem(hDlg, ctrl_id);
+    TOOLINFOW ti;
+    if (!hTT || !hCtrl || !text || !text[0]) return;
+    memset(&ti, 0, sizeof(ti));
+    ti.cbSize = TTTOOLINFOW_V1_SIZE;
+    ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+    ti.hwnd = hDlg;
+    ti.uId = (UINT_PTR)hCtrl;
+    ti.lpszText = (LPWSTR)text;
+    if (!SendMessageW(hTT, TTM_ADDTOOLW, 0, (LPARAM)&ti)) {
+        ti.cbSize = sizeof(ti);
+        SendMessageW(hTT, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+    }
+}
+
+static void init_config_tooltips(HWND hDlg)
+{
+    INITCOMMONCONTROLSEX icc;
+    HWND hTT;
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_WIN95_CLASSES | ICC_BAR_CLASSES | ICC_LISTVIEW_CLASSES;
+    InitCommonControlsEx(&icc);
+
+    hTT = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, NULL,
+                          WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+                          CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                          hDlg, NULL, ifcover_get_module(), NULL);
+    if (!hTT) return;
+    SetWindowPos(hTT, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SendMessageW(hTT, TTM_ACTIVATE, TRUE, 0);
+    SendMessageW(hTT, TTM_SETMAXTIPWIDTH, 0, 340);
+    SendMessageW(hTT, TTM_SETDELAYTIME, TTDT_INITIAL, 350);
+    SendMessageW(hTT, TTM_SETDELAYTIME, TTDT_AUTOPOP, 15000);
+
+    add_cfg_tooltip(hTT, hDlg, IDC_EDIT_MAX_PIC,
+        L"\u672C\u8868\u793A(GetPicture / PPv\u7B49)\u3067\u8FD4\u3059\u8868\u7D19\u753B\u50CF\u306E\u6700\u5927\u9577\u8FBA\u30B5\u30A4\u30BA\uFF08\u30D4\u30AF\u30BB\u30EB\u30010\u3067\u7121\u5236\u9650\uFF09\u3002");
+    add_cfg_tooltip(hTT, hDlg, IDC_EDIT_MAX_PREV,
+        L"\u30B5\u30E0\u30CD\u30A4\u30EB\u4E00\u89A7(GetPreview / PPc\u7B49)\u3067\u8FD4\u3059\u30D7\u30EC\u30D3\u30E5\u30FC\u753B\u50CF\u306E\u6700\u5927\u9577\u8FBA\u30B5\u30A4\u30BA\uFF08\u30D4\u30AF\u30BB\u30EB\uFF09\u3002");
+    add_cfg_tooltip(hTT, hDlg, IDC_EDIT_PDF_DPI,
+        L"PDF\u306E\u8868\u7D19\u3092\u753B\u50CF\u5316\u3059\u308B\u3068\u304D\u306E\u89E3\u50CF\u5EA6\uFF08DPI\u3001\u65E2\u5B9A150\uFF09\u3002\u5927\u304D\u3044\u307B\u3069\u7CBE\u7D30\u306B\u306A\u308A\u307E\u3059\u304C\u51E6\u7406\u304C\u91CD\u304F\u306A\u308A\u307E\u3059\u3002");
+    add_cfg_tooltip(hTT, hDlg, IDC_COMBO_SORT,
+        L"\u66F8\u5EAB\u5185\u3067\u3069\u306E\u753B\u50CF\u3092\u8868\u7D19\uFF08\u5148\u982D\uFF09\u3068\u3057\u3066\u9078\u3076\u304B\u306E\u4E26\u3073\u9806\u3002\n\u6570\u5024\u9806: 2.jpg\u219210.jpg / \u6587\u5B57\u9806: \u8F9E\u66F8\u9806 / \u683C\u7D0D\u9806: \u66F8\u5EAB\u5185\u306E\u683C\u7D0D\u9806\u3002");
+    add_cfg_tooltip(hTT, hDlg, IDC_CHK_COVER,
+        L"\u66F8\u5EAB\u5185\u306B cover / front / hyoushi \u306A\u3069\u306E\u8868\u7D19\u3089\u3057\u3044\u30D5\u30A1\u30A4\u30EB\u540D\u304C\u3042\u308B\u3068\u304D\u3001\u5148\u982D\u30DA\u30FC\u30B8\u3088\u308A\u512A\u5148\u3057\u3066\u8868\u7D19\u306B\u9078\u3073\u307E\u3059\u3002");
+    add_cfg_tooltip(hTT, hDlg, IDC_CHK_RAR_FAST,
+        L"RAR\u66F8\u5EAB\u306E\u8AAD\u307F\u8FBC\u307F\u3092\u901F\u304F\u3059\u308B\u305F\u3081\u3001\u5168\u30A8\u30F3\u30C8\u30EA\u3092\u4E26\u3079\u66FF\u3048\u305A\u6700\u521D\u306B\u898B\u3064\u304B\u3063\u305F\u753B\u50CF\u3092\u305D\u306E\u307E\u307E\u8868\u7D19\u306B\u4F7F\u3044\u307E\u3059\u3002");
+    add_cfg_tooltip(hTT, hDlg, IDC_CHK_BADGE,
+        L"\u751F\u6210\u3057\u305F\u8868\u7D19\u30B5\u30E0\u30CD\u30A4\u30EB\u306E\u9685\u306B\u5F62\u5F0F\u30D0\u30C3\u30B8\uFF08ZIP / RAR / PDF / EPUB \u7B49\uFF09\u3092\u91CD\u306D\u3066\u8868\u793A\u3057\u307E\u3059\u3002");
+    add_cfg_tooltip(hTT, hDlg, IDC_COMBO_FALLBACK,
+        L"\u5185\u8535\u30C7\u30B3\u30FC\u30C0\u30FC\u3084WIC\u3067\u958B\u3051\u306A\u3044\u753B\u50CF\uFF08AVIF / PSD \u7B49\uFF09\u3092\u3001\u4ED6\u306ESusie\u30D7\u30E9\u30B0\u30A4\u30F3\u3084ImageMagick\u3078\u6E21\u3059\u9806\u756A\u3092\u9078\u3073\u307E\u3059\u3002");
+    add_cfg_tooltip(hTT, hDlg, IDC_BTN_SUSIE_MGR,
+        L"\u9023\u643A\u306B\u4F7F\u3046\u4ED6\u306ESusie\u30D7\u30E9\u30B0\u30A4\u30F3\uFF08*.sph / *.spi\uFF09\u306E\u6709\u52B9/\u7121\u52B9\u3001\u512A\u5148\u9806\u4F4D\u3001\u62C5\u5F53\u3059\u308B\u62E1\u5F35\u5B50\u3092\u4E00\u89A7\u3067\u8A2D\u5B9A\u3057\u307E\u3059\u3002");
+    add_cfg_tooltip(hTT, hDlg, IDC_EDIT_IM_EXE,
+        L"ImageMagick\u306E\u5B9F\u884C\u30D5\u30A1\u30A4\u30EB\u540D\u307E\u305F\u306F\u30D1\u30B9\u3002\u7A7A\u6B04\u6642\u306FPATH\u304B\u3089 magick.exe \u3092\u81EA\u52D5\u691C\u51FA\u3057\u307E\u3059\u3002");
+    add_cfg_tooltip(hTT, hDlg, IDC_EDIT_IM_ARGS,
+        L"ImageMagick\u547C\u3073\u51FA\u3057\u6642\u306E\u5F15\u6570\u30C6\u30F3\u30D7\u30EC\u30FC\u30C8\uFF08\u7A7A\u6B04\u3067\u65E2\u5B9A\u5024\u306B\u623B\u308A\u307E\u3059\uFF09\u3002\n"
+        L"{in}: \u5165\u529B\u6307\u5B9A\uFF08\u4F8B: webp:-[0] \u3084\u30D5\u30A1\u30A4\u30EB\u30D1\u30B9[0]\uFF09\n"
+        L"{ext}: \u5143\u306E\u62E1\u5F35\u5B50\uFF08\u4F8B: avif, psd\uFF09\n"
+        L"{resize}: \u30B5\u30E0\u30CD\u30A4\u30EB\u6642\u306E\u7E2E\u5C0F\u6307\u5B9A\uFF08\u4F8B: -thumbnail 512x512>\uFF09\n"
+        L"{max}: \u6700\u5927\u9577\u8FBA\u30D4\u30AF\u30BB\u30EB\u6570\uFF08\u6570\u5024\u306E\u307F\uFF09");
+    add_cfg_tooltip(hTT, hDlg, IDC_EDIT_PREV_ONLY,
+        L"\u30B5\u30E0\u30CD\u30A4\u30EB\u4E00\u89A7(GetPreview)\u306E\u307F\u5BFE\u8C61\u306B\u3057\u3001\u672C\u8868\u793A(GetPicture)\u3067\u306Fifcover\u3092\u4F7F\u308F\u306A\u3044\u62E1\u5F35\u5B50\uFF08\u4F8B: .zip;.rar\uFF09\u3002");
+}
+
 static INT_PTR CALLBACK config_dlg_proc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     IfCoverConfig *cfg = (IfCoverConfig *)(INT_PTR)GetWindowLongPtrW(hDlg, GWLP_USERDATA);
@@ -511,6 +598,7 @@ static INT_PTR CALLBACK config_dlg_proc(HWND hDlg, UINT msg, WPARAM wParam, LPAR
         SetDlgItemTextW(hDlg, IDC_EDIT_PREV_ONLY, cfg->preview_only_exts);
         update_susie_stat_label(hDlg, cfg);
         update_im_fields_enabled(hDlg);
+        init_config_tooltips(hDlg);
         return TRUE;
     }
 
