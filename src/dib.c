@@ -619,8 +619,42 @@ static int resolve_im_exe(const wchar_t *spec, wchar_t *out, DWORD cap)
         }
     }
 
-    if (SearchPathW(NULL, spec, L".exe", cap, out, NULL) > 0)
-        return 1;
+    /* Search PATH environment variable explicitly (avoid SearchPathW's CWD lookup) */
+    {
+        DWORD plen = GetEnvironmentVariableW(L"PATH", NULL, 0);
+        if (plen > 0 && plen < 65536) {
+            wchar_t *pbuf = (wchar_t *)malloc((size_t)(plen + 1) * sizeof(wchar_t));
+            if (pbuf) {
+                if (GetEnvironmentVariableW(L"PATH", pbuf, plen + 1) > 0) {
+                    wchar_t *cur = pbuf;
+                    while (*cur) {
+                        wchar_t *semi = wcschr(cur, L';');
+                        size_t dlen;
+                        if (semi) *semi = L'\0';
+                        while (*cur == L' ' || *cur == L'"') cur++;
+                        dlen = wcslen(cur);
+                        while (dlen > 0 && (cur[dlen - 1] == L' ' || cur[dlen - 1] == L'"'))
+                            cur[--dlen] = L'\0';
+                        if (dlen > 0 && !(dlen == 1 && cur[0] == L'.')) {
+                            size_t need_slash = (cur[dlen - 1] != L'\\' && cur[dlen - 1] != L'/') ? 1 : 0;
+                            if (dlen + need_slash + wcslen(spec) + 1 < cap) {
+                                wcscpy(out, cur);
+                                if (need_slash) wcscat(out, L"\\");
+                                wcscat(out, spec);
+                                if (GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES) {
+                                    free(pbuf);
+                                    return 1;
+                                }
+                            }
+                        }
+                        if (!semi) break;
+                        cur = semi + 1;
+                    }
+                }
+                free(pbuf);
+            }
+        }
+    }
     return 0;
 }
 
@@ -2051,9 +2085,21 @@ static int try_imagemagick_file_raw(
     ext_w[0] = L'\0';
     detect_im_ext((const uint8_t *)"", 0, path, ext_w, sizeof(ext_w) / sizeof(ext_w[0]));
 
-    if (wcslen(path) + 4 >= (sizeof(in_tok) / sizeof(in_tok[0])))
-        return SPI_NOT_SUPPORT;
-    swprintf(in_tok, sizeof(in_tok) / sizeof(in_tok[0]), L"\"%ls\"", path);
+    {
+        wchar_t full_in[MAX_PATH * 2];
+        DWORD flen;
+        const wchar_t *q;
+        for (q = path; *q; q++) {
+            if (*q < 0x20 || *q == L'"')
+                return SPI_NOT_SUPPORT;
+        }
+        flen = GetFullPathNameW(path, (DWORD)(sizeof(full_in) / sizeof(full_in[0])), full_in, NULL);
+        if (flen == 0 || flen >= (sizeof(full_in) / sizeof(full_in[0])) || full_in[flen - 1] == L'\\')
+            return SPI_NOT_SUPPORT;
+        if (flen + 4 >= (sizeof(in_tok) / sizeof(in_tok[0])))
+            return SPI_NOT_SUPPORT;
+        swprintf(in_tok, sizeof(in_tok) / sizeof(in_tok[0]), L"\"%ls\"", full_in);
+    }
 
     if (!want_info_only && max_size > 0) {
         swprintf(resize_tok, 64, L"-thumbnail \"%dx%d>\"", max_size, max_size);

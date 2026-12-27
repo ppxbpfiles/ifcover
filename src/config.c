@@ -70,7 +70,21 @@ HMODULE ifcover_load_companion_dll(const wchar_t *dll_name)
             return h;
     }
 
-    return LoadLibraryW(dll_name);
+    /* Avoid CWD DLL hijacking: search only Application Dir + System32 */
+    h = LoadLibraryExW(dll_name, NULL, 0x00000200u | 0x00000800u);
+    if (!h) {
+        wchar_t sysdir[MAX_PATH * 2];
+        UINT slen = GetSystemDirectoryW(sysdir, (UINT)(sizeof(sysdir) / sizeof(sysdir[0]) - 2));
+        if (slen > 0 && slen + 1 + wcslen(dll_name) + 1 < (sizeof(sysdir) / sizeof(sysdir[0]))) {
+            if (sysdir[slen - 1] != L'\\') {
+                sysdir[slen++] = L'\\';
+                sysdir[slen] = L'\0';
+            }
+            wcscat(sysdir, dll_name);
+            h = LoadLibraryW(sysdir);
+        }
+    }
+    return h;
 }
 
 static int get_ini_path(wchar_t *ini, DWORD cap)
