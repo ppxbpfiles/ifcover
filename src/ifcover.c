@@ -11,13 +11,23 @@
 #include "raw_handler.h"
 #include "audio_handler.h"
 #include "thumb_handler.h"
+#include "version_info.h"
 #include <stdlib.h>
+
+#ifndef IFCOVER_VERSION
+#define IFCOVER_VERSION "v1.3.1"
+#endif
+#ifndef IFCOVER_BUILD_DATE
+#define IFCOVER_BUILD_DATE "unknown"
+#endif
+#define IFC_W2(x) L##x
+#define IFC_W(x)  IFC_W2(x)
 #include <string.h>
 #include <wchar.h>
 
 static const char *const g_plugin_info_a[] = {
     "00IN",
-    "PDF, Archive, RAW & Media Cover Plug-in (ifcover) v1.30",
+    "PDF, Archive, RAW & Media Cover Plug-in (ifcover) " IFCOVER_VERSION " (" IFCOVER_BUILD_DATE ")",
     "*.PDF;*.AI;*.EPUB;*.AZW3;*.MOBI;*.AZW;*.PRC;*.FB2;*.DWG;*.DXF;*.PSD;*.PSB;*.BLEND;*.DOCX;*.XLSX;*.PPTX;*.ODT;*.ODS;*.ODP;*.ZIP;*.CBZ;*.RAR;*.CBR;*.7Z;*.CB7;*.CBT;*.TAR;*.LZH;*.LHA",
     "PDF / Ebook / CAD / Design / Office / Archive Cover",
     "*.DNG;*.CR2;*.CR3;*.CRW;*.NEF;*.NRW;*.ARW;*.SR2;*.SRF;*.ORF;*.RW2;*.RAF;*.PEF;*.RWL;*.SRW;*.X3F;*.MRW;*.MDC;*.DCR;*.K25;*.KDC;*.ERF;*.IIQ;*.3FR;*.FFF;*.MEF;*.MOS;*.RMF;*.STI;*.RAW",
@@ -28,7 +38,7 @@ static const char *const g_plugin_info_a[] = {
 
 static const wchar_t *const g_plugin_info_w[] = {
     L"00IN",
-    L"PDF, Archive, RAW & Media Cover Plug-in (ifcover) v1.30",
+    L"PDF, Archive, RAW & Media Cover Plug-in (ifcover) " IFC_W(IFCOVER_VERSION) L" (" IFC_W(IFCOVER_BUILD_DATE) L")",
     L"*.PDF;*.AI;*.EPUB;*.AZW3;*.MOBI;*.AZW;*.PRC;*.FB2;*.DWG;*.DXF;*.PSD;*.PSB;*.BLEND;*.DOCX;*.XLSX;*.PPTX;*.ODT;*.ODS;*.ODP;*.ZIP;*.CBZ;*.RAR;*.CBR;*.7Z;*.CB7;*.CBT;*.TAR;*.LZH;*.LHA",
     L"PDF / Ebook / CAD / Design / Office / Archive Cover",
     L"*.DNG;*.CR2;*.CR3;*.CRW;*.NEF;*.NRW;*.ARW;*.SR2;*.SRF;*.ORF;*.RW2;*.RAF;*.PEF;*.RWL;*.SRW;*.X3F;*.MRW;*.MDC;*.DCR;*.K25;*.KDC;*.ERF;*.IIQ;*.3FR;*.FFF;*.MEF;*.MOS;*.RMF;*.STI;*.RAW",
@@ -472,9 +482,40 @@ static int build_input_w(LPCWSTR buf, LONG_PTR len, unsigned int flag, IfCoverIn
     return SPI_NOT_SUPPORT;
 }
 
+static int is_preview_only_input(const IfCoverConfig *cfg, const IfCoverInput *in,
+                                 const char *badge_label, int kind)
+{
+    if (!cfg || !cfg->preview_only_exts[0])
+        return 0;
+    if (in && !in->is_memory && in->path) {
+        const wchar_t *ext = get_ext_w(in->path);
+        if (ext && ifcover_is_preview_only_ext(cfg, ext))
+            return 1;
+    }
+    if (badge_label && badge_label[0]) {
+        wchar_t wlbl[16];
+        size_t i = 0;
+        while (badge_label[i] && i + 1 < 16) {
+            wlbl[i] = (wchar_t)(unsigned char)badge_label[i];
+            i++;
+        }
+        wlbl[i] = L'\0';
+        if (ifcover_is_preview_only_ext(cfg, wlbl))
+            return 1;
+    }
+    if (kind == INPUT_KIND_PDF && ifcover_is_preview_only_ext(cfg, L"PDF"))
+        return 1;
+    if (kind == INPUT_KIND_AUDIO &&
+        (ifcover_is_preview_only_ext(cfg, L"MP3") || ifcover_is_preview_only_ext(cfg, L"MP4")))
+        return 1;
+    return 0;
+}
+
 int WINAPI GetPictureInfoW(LPCWSTR buf, LONG_PTR len, unsigned int flag, PictureInfo *lpInfo)
 {
     IfCoverInput in;
+    IfCoverConfig cfg;
+    char badge_label[16] = "";
     int err, kind;
 
     if (!lpInfo)
@@ -484,7 +525,10 @@ int WINAPI GetPictureInfoW(LPCWSTR buf, LONG_PTR len, unsigned int flag, Picture
     if (err != SPI_ALL_RIGHT)
         return err;
 
-    kind = detect_input_kind(&in, NULL, 0);
+    kind = detect_input_kind(&in, badge_label, sizeof(badge_label));
+    ifcover_get_config(&cfg);
+    if (is_preview_only_input(&cfg, &in, badge_label, kind))
+        return SPI_NOT_SUPPORT;
     if (kind == INPUT_KIND_PDF)
         return ifcover_pdf_get_info(&in, lpInfo);
     if (kind == INPUT_KIND_MOBI)
@@ -541,18 +585,16 @@ static int get_image_common_w(
     if (err != SPI_ALL_RIGHT)
         return err;
 
-    if (!is_preview) {
-        IfCoverConfig cfg;
-        const wchar_t *ext = (!in.is_memory && in.path) ? get_ext_w(in.path) : NULL;
-        ifcover_get_config(&cfg);
-        if (ifcover_is_preview_only_ext(&cfg, ext))
-            return SPI_NOT_SUPPORT;
-    }
-
     if (lpProgressCallback && lpProgressCallback(0, 100, lData) != 0)
         return SPI_ABORT;
 
     kind = detect_input_kind(&in, badge_label, sizeof(badge_label));
+    if (!is_preview) {
+        IfCoverConfig cfg;
+        ifcover_get_config(&cfg);
+        if (is_preview_only_input(&cfg, &in, badge_label, kind))
+            return SPI_NOT_SUPPORT;
+    }
     if (kind == INPUT_KIND_PDF)
         err = ifcover_pdf_render(&in, is_preview, pHBInfo, pHBm);
     else if (kind == INPUT_KIND_MOBI)

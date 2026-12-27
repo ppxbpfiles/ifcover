@@ -1,9 +1,18 @@
 CC64 := x86_64-w64-mingw32-gcc
 CC32 := i686-w64-mingw32-gcc
+WINDRES64 := x86_64-w64-mingw32-windres
+WINDRES32 := i686-w64-mingw32-windres
+
+VERSION ?= v1.3.1
+BUILD_DATE := $(shell date '+%Y-%m-%d %H:%M')
+VER_CSV := $(shell echo '$(VERSION)' | sed -E 's/^[^0-9]*([0-9]+)\.([0-9]+)\.([0-9]+).*/\1,\2,\3,0/')
+VER_HDR := build/version_info.h
+RES64_OBJ := build/ifcover_res64.o
+RES32_OBJ := build/ifcover_res32.o
 
 LJP_VER := 3.2.2
 LJP_DIR := third_party/libjpeg-turbo
-CFLAGS := -O2 -Wall -Wextra -Wno-cast-function-type -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0601 -I$(LJP_DIR)/include
+CFLAGS := -O2 -Wall -Wextra -Wno-cast-function-type -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0601 -Ibuild -I$(LJP_DIR)/include
 LDFLAGS := -shared -static-libgcc -Wl,--kill-at -Wl,--enable-stdcall-fixup
 LIBS := -luser32 -lcomctl32 -lole32 -loleaut32 -luuid -lwindowscodecs
 
@@ -13,11 +22,11 @@ SRCS := src/ifcover.c src/config.c src/config_dlg.c src/dib.c src/badge.c \
         src/thumb_handler.c
 DEF  := src/ifcover.def
 
-VERSION ?= v1.3.1
-
-.PHONY: all clean x64 x86 deps dist
+.PHONY: all clean x64 x86 deps dist FORCE
 
 all: x64 x86
+
+FORCE:
 
 x64: build/ifcover.sph
 
@@ -41,12 +50,22 @@ deps:
 build:
 	mkdir -p build
 
-build/ifcover.sph: $(SRCS) $(DEF) $(LJP_DIR)/lib64/libturbojpeg.a | build
-	$(CC64) $(CFLAGS) $(LDFLAGS) -o $@ $(SRCS) $(DEF) $(LJP_DIR)/lib64/libturbojpeg.a $(LIBS)
+$(VER_HDR): FORCE | build
+	@printf '#define IFCOVER_VERSION "%s"\n#define IFCOVER_BUILD_DATE "%s"\n#define IFCOVER_VER_NUM %s\n' \
+		'$(VERSION)' '$(BUILD_DATE)' '$(VER_CSV)' > $@
+
+$(RES64_OBJ): src/ifcover.rc $(VER_HDR) | build
+	$(WINDRES64) -Ibuild $< -O coff -o $@
+
+$(RES32_OBJ): src/ifcover.rc $(VER_HDR) | build
+	$(WINDRES32) -Ibuild $< -O coff -o $@
+
+build/ifcover.sph: $(SRCS) $(DEF) $(VER_HDR) $(RES64_OBJ) $(LJP_DIR)/lib64/libturbojpeg.a | build
+	$(CC64) $(CFLAGS) $(LDFLAGS) -o $@ $(SRCS) $(DEF) $(RES64_OBJ) $(LJP_DIR)/lib64/libturbojpeg.a $(LIBS)
 	x86_64-w64-mingw32-strip --strip-unneeded $@
 
-build/ifcover.spi: $(SRCS) $(DEF) $(LJP_DIR)/lib32/libturbojpeg.a | build
-	$(CC32) $(CFLAGS) $(LDFLAGS) -o $@ $(SRCS) $(DEF) $(LJP_DIR)/lib32/libturbojpeg.a $(LIBS)
+build/ifcover.spi: $(SRCS) $(DEF) $(VER_HDR) $(RES32_OBJ) $(LJP_DIR)/lib32/libturbojpeg.a | build
+	$(CC32) $(CFLAGS) $(LDFLAGS) -o $@ $(SRCS) $(DEF) $(RES32_OBJ) $(LJP_DIR)/lib32/libturbojpeg.a $(LIBS)
 	i686-w64-mingw32-strip --strip-unneeded $@
 
 dist: all

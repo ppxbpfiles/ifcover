@@ -21,6 +21,11 @@ enum {
 
 #define IFCOVER_DEFAULT_IM_EXE  L"magick.exe"
 #define IFCOVER_DEFAULT_IM_ARGS L"{in} {resize} -background white -alpha remove -alpha off -depth 8 bmp3:-"
+#define IFCOVER_DEFAULT_PREVIEW_ONLY_EXTS \
+    L"*.PDF;*.EPUB;*.AZW3;*.MOBI;*.AZW;*.PRC;*.FB2;*.DOCX;*.XLSX;*.PPTX;*.ODT;*.ODS;*.ODP;" \
+    L"*.ZIP;*.CBZ;*.RAR;*.CBR;*.7Z;*.CB7;*.CBT;*.TAR;*.LZH;*.LHA;" \
+    L"*.MP3;*.FLAC;*.M4A;*.M4B;*.OGG;*.OPUS;*.WMA;*.WAV;*.AIF;*.AIFF;*.DSF;*.WV;*.APE;*.MPC;*.MKA;" \
+    L"*.MP4;*.M4V;*.MOV;*.MKV;*.WEBM"
 
 typedef struct IfCoverConfig {
     int     max_picture_size;     /* Max pixel dimension for PDF in GetPicture (default 1600) */
